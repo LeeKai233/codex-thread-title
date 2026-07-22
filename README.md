@@ -1,0 +1,85 @@
+# Codex Thread Title
+
+Codex Thread Title keeps terminal work readable by assigning a short title to
+each Codex thread. It uses the first user request for an immediate local title,
+then can refresh the title periodically as the active work changes.
+
+This repository is a Codex plugin and a small repository marketplace. It is
+intended for Linux and WSL with Python 3.11 or newer. tmux is optional, but it
+improves process-to-pane ownership checks.
+
+## Install from GitHub
+
+Add the repository marketplace and install the plugin:
+
+```sh
+codex plugin marketplace add LeeKai233/codex-thread-title
+codex plugin add codex-thread-title@codex-thread-title
+```
+
+Open `/hooks` in Codex, review and trust the two command hooks, then start a
+new thread. Plugin-bundled hooks are not trusted automatically after install.
+
+## Local development install
+
+From a checkout of this repository:
+
+```sh
+codex plugin marketplace add /absolute/path/to/codex-thread-title
+codex plugin add codex-thread-title@codex-thread-title
+```
+
+After changing the plugin, refresh the configured marketplace, reinstall the
+plugin, and start a new thread so Codex loads the new plugin cache.
+
+## Configuration
+
+The default mode uses a model summary when the active Codex provider and its
+configured environment key are available. Otherwise it uses a local title and
+continues without an error. Settings can be placed in:
+
+`$XDG_CONFIG_HOME/codex-thread-title/config.toml`
+
+Environment variables named `CODEX_THREAD_TITLE_*` override file settings.
+See [`config.example.toml`](config.example.toml) for the supported file keys.
+Useful settings include the title language, model, provider, API base, API-key
+variable, summary mode, refresh interval, maximum title length, and state
+retention. `auto` mode uses the first configured Codex provider whose key is
+available and falls back to a local title when no key is present. `local` mode
+never makes a provider request.
+
+Model summaries send a clipped dialogue excerpt to the configured provider and
+consume provider tokens. Local titles do not make network requests. API keys
+are read from the environment only.
+
+## Optional persistent scheduler
+
+The plugin automatically starts one persistent scheduler from hook activity.
+The scheduler is guarded by a data-directory lock, so repeated hook events do
+not create a process per event. Linux users who prefer an always-on user
+service can install the versioned unit from
+`plugins/codex-thread-title/systemd/` with the included installer.
+
+Use the diagnostic command when checking a local installation:
+
+```sh
+python3 plugins/codex-thread-title/scripts/codex_thread_title.py doctor --json
+```
+
+## Development
+
+```sh
+python3 -m unittest discover -s tests -p 'test_*.py' -v
+python3 -m compileall -q plugins tests
+ruff check plugins tests
+```
+
+The plugin uses only the Python standard library at runtime.
+
+## Data locations
+
+The plugin reads Codex configuration and session data through `CODEX_HOME`,
+but writes its own state, jobs, logs, scheduler lock, and provider health data
+under `PLUGIN_DATA` or the user state fallback. Runtime data is never
+committed to this repository. The `doctor` command prints both roots so a
+misplaced deployment is visible.

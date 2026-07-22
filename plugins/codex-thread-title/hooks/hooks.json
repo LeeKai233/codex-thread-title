@@ -1,0 +1,29 @@
+{
+  "description": "Create and refresh readable Codex thread titles.",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$PLUGIN_ROOT/scripts/codex_thread_title.py\" hook user-prompt",
+            "timeout": 5,
+            "statusMessage": "Naming thread"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$PLUGIN_ROOT/scripts/codex_thread_title.py\" hook stop",
+            "timeout": 5,
+            "statusMessage": "Updating thread title"
+          }
+        ]
+      }
+    ]
+  }
+}

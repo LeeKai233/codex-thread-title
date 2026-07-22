@@ -1,0 +1,18 @@
+[Unit]
+Description=Codex Thread Title scheduler
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=CODEX_HOME=%h/.codex
+Environment=PLUGIN_ROOT=@PLUGIN_ROOT@
+Environment=PLUGIN_DATA=%h/.local/state/codex-thread-title
+EnvironmentFile=-%h/.config/codex-thread-title/environment
+ExecStart=/usr/bin/env python3 @PLUGIN_ROOT@/scripts/codex_thread_title.py scheduler --persistent
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

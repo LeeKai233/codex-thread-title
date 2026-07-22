@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.env
+.env.*
+!.env.example
+.DS_Store
+
+# Local Codex/plugin runtime data.
+.codex/
+.agents/plugins/cache/
+runtime/
+state/
+logs/

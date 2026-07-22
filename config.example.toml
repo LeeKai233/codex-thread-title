@@ -1,0 +1,16 @@
+# Copy this file to ~/.config/codex-thread-title/config.toml.
+
+language = "zh-CN"
+summary_mode = "auto" # auto, model, or local
+model = "gpt-5.6-luna"
+reasoning_effort = "low"
+
+# Leave these empty to discover the active Codex provider from CODEX_HOME.
+provider = ""
+api_base = ""
+api_key_env = ""
+
+summary_interval_seconds = 900
+idle_lease_seconds = 1800
+scheduler_poll_seconds = 30
+max_title_length = 24
