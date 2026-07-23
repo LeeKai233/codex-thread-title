@@ -14,17 +14,26 @@ improves process-to-pane ownership checks.
   <img src="demo/thread-title-demo.gif" alt="Codex Thread Title tmux demo" width="900">
 </p>
 
-The recording shows a first model-generated title followed by a title refresh
-when the active work changes. The GIF uses a 10-second demo interval; the
-default plugin interval remains 15 minutes.
+The recording is a real pixel capture of the bottom-left pane in a temporary
+2x2 window inside the attached Windows Terminal Preview session. It preserves
+the live WSL terminal background, font, Codex TUI, pane title, and tmux status
+bar. The title changes from the first prompt to the current second-phase
+dialogue; the GIF accelerates the two real-pixel segments to less than ten
+seconds, while the cast keeps the original terminal timing.
 
-The reproducible recorder starts a separate read-only tmux pane and leaves
-other sessions untouched. It requires `tmux`, `codex`, `asciinema`, `agg`, and
-an enabled and trusted installation of this plugin:
+The reproducible recorder leaves existing windows and panes untouched. It
+requires `tmux`, `codex`, `asciinema`, `ffmpeg`, `ffprobe`, `jq`, PowerShell,
+and a Windows `ffmpeg.exe` build with `gdigrab` support. The plugin must be
+enabled and trusted in Codex:
 
 ```sh
-./demo/record-demo.sh
+./demo/record-demo.sh --client /dev/pts/0 --reference-pane %3
 ```
+
+The recorder defaults to the plugin's local summary mode so the demo remains
+reproducible without an external provider quota. Set
+`CODEX_THREAD_TITLE_DEMO_SUMMARY_MODE=auto` to exercise the configured model
+provider instead. Keep Windows Terminal Preview visible while recording.
 
 The raw recording is available as [`demo/thread-title-demo.cast`](demo/thread-title-demo.cast)
 and can be replayed with `asciinema play demo/thread-title-demo.cast`.
