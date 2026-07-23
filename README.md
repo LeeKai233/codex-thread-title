@@ -18,10 +18,10 @@ The recording is a real pixel capture of the bottom-left pane in a temporary
 2x2 window inside the attached Windows Terminal Preview session. It preserves
 the live WSL terminal background, font, Codex TUI, pane title, and tmux status
 bar. An extra terminal row above the pane keeps the title clear of the crop,
-and a red outline follows the changing thread-title field. The title changes
-from the first prompt to the current second-phase dialogue; the GIF accelerates
-the two real-pixel segments to less than ten seconds, while the cast keeps the
-original terminal timing.
+and a thin, vertically padded red outline follows the changing thread-title
+field. The title changes from the first prompt to the current second-phase
+dialogue; the GIF accelerates the two real-pixel segments to less than ten
+seconds, while the cast keeps the original terminal timing.
 
 The reproducible recorder leaves existing windows and panes untouched. It
 requires `tmux`, `codex`, `asciinema`, `ffmpeg`, `ffprobe`, `jq`, PowerShell,

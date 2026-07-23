@@ -18,6 +18,10 @@ wslpath_bin=$(command -v wslpath || true)
 demo_interval=10
 demo_summary_mode=${CODEX_THREAD_TITLE_DEMO_SUMMARY_MODE:-local}
 title_context_height=16
+title_box_start_column=44
+title_box_vertical_margin=5
+title_box_line_width=1
+title_box_padding=4
 client_tty=""
 reference_pane=""
 session_name=""
@@ -472,8 +476,21 @@ compute_capture_region() {
         "$capture_title" "$capture_dpi" "$capture_x" "$capture_y" "$capture_w" "$capture_h"
 }
 
+ensure_terminal_foreground() {
+    local _
+    for _ in 1 2 3; do
+        if "$powershell_bin" -NoProfile -ExecutionPolicy Bypass \
+            -File "$region_script" -Activate -RequireForeground >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    fail 'Windows Terminal Preview lost foreground focus before pixel capture'
+}
+
 start_screen_capture() {
     local output=$1
+    ensure_terminal_foreground
     local output_win
     output_win=$($wslpath_bin -w "$output")
     local source_x source_y source_w source_h
@@ -553,13 +570,14 @@ process_segment() {
     duration=$("$ffprobe_bin" -v error -show_entries format=duration -of default=nw=1:nk=1 "$input")
     factor=$(awk -v duration="$duration" -v target="$max_duration" \
         'BEGIN { if (duration > target) printf "%.8f", target / duration; else print "1.00000000" }')
-    box_x=$(awk -v cell="$capture_cell_width" 'BEGIN { printf "%d", 40 * cell - 4 }')
+    box_x=$(awk -v cell="$capture_cell_width" -v start="$title_box_start_column" \
+        -v padding="$title_box_padding" 'BEGIN { printf "%d", start * cell - padding }')
     box_width=$(awk -v cell="$capture_cell_width" -v chars="${#title_value}" \
-        'BEGIN { printf "%d", (chars + 3) * cell + 8 }')
-    box_y=$((title_context_height - 2))
-    box_height=$((title_context_height + 4))
+        -v padding="$title_box_padding" 'BEGIN { printf "%d", (chars + 3) * cell + 2 * padding }')
+    box_y=$((title_context_height - title_box_vertical_margin))
+    box_height=$((title_context_height + 2 * title_box_vertical_margin))
     "$ffmpeg_bin" -hide_banner -loglevel error -y -i "$input" \
-        -vf "setpts=${factor}*PTS,tpad=stop_mode=clone:stop_duration=${hold_duration},drawbox=x=${box_x}:y=${box_y}:w=${box_width}:h=${box_height}:color=0xFF3B30@0.95:t=3" \
+        -vf "setpts=${factor}*PTS,tpad=stop_mode=clone:stop_duration=${hold_duration},drawbox=x=${box_x}:y=${box_y}:w=${box_width}:h=${box_height}:color=0xFF3B30@0.95:t=${title_box_line_width}" \
         -an -c:v libx264 -preset veryfast -crf 18 -pix_fmt yuv420p "$output"
 }
 
