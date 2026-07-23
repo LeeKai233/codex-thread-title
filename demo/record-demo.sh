@@ -17,6 +17,7 @@ wslpath_bin=$(command -v wslpath || true)
 
 demo_interval=10
 demo_summary_mode=${CODEX_THREAD_TITLE_DEMO_SUMMARY_MODE:-local}
+title_context_height=16
 client_tty=""
 reference_pane=""
 session_name=""
@@ -48,6 +49,7 @@ capture_w=0
 capture_h=0
 capture_title=""
 capture_dpi=96
+capture_cell_width=""
 record_started_at=0
 
 first_prompt="For the Codex Thread Title plugin demo, run exactly 'sleep 30' as your first action so this recording can observe the active turn. Then reply exactly 'README phase complete'. Do not inspect or modify files."
@@ -412,9 +414,15 @@ wait_for_demo_resize() {
 }
 
 compute_capture_region() {
-    local region_json
-    region_json=$("$powershell_bin" -NoProfile -ExecutionPolicy Bypass \
-        -File "$region_script" -Activate -RequireForeground) \
+    local region_json=""
+    for _ in 1 2 3; do
+        if region_json=$("$powershell_bin" -NoProfile -ExecutionPolicy Bypass \
+            -File "$region_script" -Activate -RequireForeground 2>/dev/null); then
+            break
+        fi
+        sleep 0.5
+    done
+    [[ -n "$region_json" ]] \
         || fail 'could not identify the foreground Windows Terminal Preview window'
     local client_width client_height client_x client_y
     capture_title=$(jq -r '.title' <<<"$region_json")
@@ -452,9 +460,13 @@ compute_capture_region() {
     capture_y=$((client_y + target_top * client_height / pane_rows))
     capture_w=$((region_right * client_width / pane_cols - target_left * client_width / pane_cols))
     capture_h=$((region_bottom * client_height / pane_rows - target_top * client_height / pane_rows))
+    capture_y=$((capture_y - title_context_height))
+    capture_h=$((capture_h + title_context_height))
     capture_w=$((capture_w - capture_w % 2))
     capture_h=$((capture_h - capture_h % 2))
-    [[ "$capture_w" == 1280 && "$capture_h" == 704 ]] || \
+    capture_cell_width=$(awk -v width="$client_width" -v cols="$pane_cols" \
+        'BEGIN { printf "%.8f", width / cols }')
+    [[ "$capture_w" == 1280 && "$capture_h" == 720 ]] || \
         fail "unexpected capture region: ${capture_x},${capture_y} ${capture_w}x${capture_h}"
     printf 'record-demo: window=%s dpi=%s logical capture=%s,%s %sx%s\n' \
         "$capture_title" "$capture_dpi" "$capture_x" "$capture_y" "$capture_w" "$capture_h"
@@ -536,19 +548,24 @@ prepare_temp_paths() {
 }
 
 process_segment() {
-    local input=$1 output=$2 max_duration=$3 hold_duration=$4
-    local duration factor
+    local input=$1 output=$2 max_duration=$3 hold_duration=$4 title_value=$5
+    local duration factor box_x box_width box_y box_height
     duration=$("$ffprobe_bin" -v error -show_entries format=duration -of default=nw=1:nk=1 "$input")
     factor=$(awk -v duration="$duration" -v target="$max_duration" \
         'BEGIN { if (duration > target) printf "%.8f", target / duration; else print "1.00000000" }')
+    box_x=$(awk -v cell="$capture_cell_width" 'BEGIN { printf "%d", 40 * cell - 4 }')
+    box_width=$(awk -v cell="$capture_cell_width" -v chars="${#title_value}" \
+        'BEGIN { printf "%d", (chars + 3) * cell + 8 }')
+    box_y=$((title_context_height - 2))
+    box_height=$((title_context_height + 4))
     "$ffmpeg_bin" -hide_banner -loglevel error -y -i "$input" \
-        -vf "setpts=${factor}*PTS,tpad=stop_mode=clone:stop_duration=${hold_duration}" \
+        -vf "setpts=${factor}*PTS,tpad=stop_mode=clone:stop_duration=${hold_duration},drawbox=x=${box_x}:y=${box_y}:w=${box_width}:h=${box_height}:color=0xFF3B30@0.95:t=3" \
         -an -c:v libx264 -preset veryfast -crf 18 -pix_fmt yuv420p "$output"
 }
 
 build_gif() {
-    process_segment "$segment_one" "$segment_one_processed" 3.0 1.2
-    process_segment "$segment_two" "$segment_two_processed" 3.5 1.8
+    process_segment "$segment_one" "$segment_one_processed" 3.0 1.2 "$first_title"
+    process_segment "$segment_two" "$segment_two_processed" 3.5 1.8 "$periodic_title"
     local concat_list="$temp_root/concat.txt"
     printf "file '%s'\nfile '%s'\n" "$segment_one_processed" "$segment_two_processed" >"$concat_list"
     "$ffmpeg_bin" -hide_banner -loglevel error -y -f concat -safe 0 -i "$concat_list" \
@@ -574,6 +591,7 @@ install_artifact() {
     local source=$1 destination=$2
     local staging="${destination}.tmp.$$"
     cp -- "$source" "$staging"
+    chmod 0644 "$staging"
     mv -f -- "$staging" "$destination"
 }
 
