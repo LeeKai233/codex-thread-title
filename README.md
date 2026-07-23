@@ -8,6 +8,27 @@ This repository is a Codex plugin and a small repository marketplace. It is
 intended for Linux and WSL with Python 3.11 or newer. tmux is optional, but it
 improves process-to-pane ownership checks.
 
+## Demo
+
+<p align="center">
+  <img src="demo/thread-title-demo.gif" alt="Codex Thread Title tmux demo" width="900">
+</p>
+
+The recording shows a first model-generated title followed by a title refresh
+when the active work changes. The GIF uses a 10-second demo interval; the
+default plugin interval remains 15 minutes.
+
+The reproducible recorder starts a separate read-only tmux pane and leaves
+other sessions untouched. It requires `tmux`, `codex`, `asciinema`, `agg`, and
+an enabled and trusted installation of this plugin:
+
+```sh
+./demo/record-demo.sh
+```
+
+The raw recording is available as [`demo/thread-title-demo.cast`](demo/thread-title-demo.cast)
+and can be replayed with `asciinema play demo/thread-title-demo.cast`.
+
 ## Install from GitHub
 
 Add the repository marketplace and install the plugin:
