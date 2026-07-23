@@ -1,8 +1,27 @@
 # Codex Thread Title
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 Codex Thread Title keeps terminal work readable by assigning a short title to
 each Codex thread. It uses the first user request for an immediate local title,
 then can refresh the title periodically as the active work changes.
+
+## Why this exists
+
+When I use Codex CLI inside tmux with thread titles enabled, the default title
+is the current session UUID. Unlike the web app, each conversation is not
+automatically summarized (and, honestly, the web app's summaries are pretty
+terrible anyway).
+
+After `codex resume`, that leaves a wall of UUIDs. You have to press `Ctrl+E`
+to expand the selected session before you can tell what it contains. Codex CLI
+does provide `/rename`, but if an AI is already doing the thinking, why should
+I manually name every session? That is a ridiculous job for the human.
+
+So I built this hook to remove the whole nuisance: it summarizes the first
+request, refreshes the title as the work changes, and keeps tmux sessions
+legible. In other words, become the lord of your own cyber-farm. Crack your
+whip!
 
 This repository is a Codex plugin and a small repository marketplace. It is
 intended for Linux and WSL with Python 3.11 or newer. tmux is optional, but it
