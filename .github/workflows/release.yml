@@ -60,4 +60,4 @@ jobs:
           for file in codex-thread-title-*; do
             case "$file" in *.sha256|checksums.txt) ;; *) sha256sum "$file" > "$file.sha256" ;; esac
           done
-          gh release create "${GITHUB_REF_NAME}" --generate-notes *
+          gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --verify-tag --generate-notes *
