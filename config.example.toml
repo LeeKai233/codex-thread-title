@@ -1,4 +1,5 @@
-# Copy this file to ~/.config/codex-thread-title/config.toml.
+# Copy this file to ~/.config/codex-thread-title/config.toml on Linux/WSL, or
+# %APPDATA%\\codex-thread-title\\config.toml on Windows.
 
 language = "zh-CN"
 summary_mode = "auto" # auto, model, or local
@@ -14,3 +15,8 @@ summary_interval_seconds = 900
 idle_lease_seconds = 1800
 scheduler_poll_seconds = 30
 max_title_length = 24
+state_retention_seconds = 2592000
+
+# Optional per-tab/runtime isolation. `codex-thread-title windows` sets this automatically;
+# direct codex sessions can set a stable value in the environment instead:
+# CODEX_THREAD_TITLE_RUNTIME = "windows-tab-1"

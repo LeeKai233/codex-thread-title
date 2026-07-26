@@ -12,7 +12,14 @@ Codex Thread Title 通过为每个 Codex 对话线程分配简短标题，让终
 
 于是我做了这个 hook：它会自动总结首个请求，并随着当前工作阶段变化刷新标题，让 tmux 里的 session 始终可辨认，免去上面那一切困扰。在自己的赛博农场里成为真正的 lord。Crack your whip!
 
-这个仓库是一个 Codex 插件，同时也是一个小型仓库 marketplace。它面向 Linux 和 WSL，要求 Python 3.11 或更高版本。tmux 不是必需的，但可以增强进程到 pane 的归属检查。
+这个仓库是一个 Codex 插件，同时也是一个小型仓库 marketplace。运行时现在是
+Rust 二进制 `codex-thread-title`，支持 Windows x64、Linux x64 和 WSL x64。标题和调度
+不依赖 tmux；在 Linux 上有 tmux 时，额外的 pane 元数据可以增强归属诊断。
+
+每个 Codex 会话都会根据 `CODEX_HOME`、仓库路径和可选 runtime id 隔离状态，因而不同
+Windows Terminal tab、WSL shell 或 checkout 不会串标题。Windows 使用独立的
+loopback app-server 和官方 `codex --remote`；Linux/WSL 继续使用现有 Unix
+app-server daemon。
 
 ## 演示
 
@@ -34,14 +41,42 @@ Codex Thread Title 通过为每个 Codex 对话线程分配简短标题，让终
 
 ## 从 GitHub 安装
 
-添加仓库 marketplace 并安装插件：
+先安装匹配的 `codex-thread-title`。WSL/Linux：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/LeeKai233/codex-thread-title/main/install.sh | bash
+```
+
+Windows PowerShell：
+
+```powershell
+irm https://raw.githubusercontent.com/LeeKai233/codex-thread-title/main/install.ps1 | iex
+```
+
+安装器会校验 GitHub Release 附带的 SHA256 文件，并把 `codex-thread-title`/`codex-thread-title.exe`
+放进用户级 bin 目录。然后添加仓库 marketplace 并安装插件：
 
 ```sh
 codex plugin marketplace add LeeKai233/codex-thread-title
 codex plugin add codex-thread-title@codex-thread-title
 ```
 
-在 Codex 中打开 `/hooks`，检查并信任这两个命令 hook，然后开始一个新 thread。插件自带的 hook 安装后不会自动获得信任。
+在 Codex 中打开 `/hooks`，检查并信任这两个 `codex-thread-title` 命令 hook，然后开始一个
+新 thread。插件自带的 hook 安装后不会自动获得信任。
+
+这几个命令的职责不同：
+
+| 命令 | 作用 |
+| --- | --- |
+| `codex-thread-title hook ...` | Codex 在 `UserPromptSubmit` 和 `Stop` 事件时自动调用的标题运行时。 |
+| `codex-thread-title scheduler` | 由 hook 启动的后台任务处理器。 |
+| `codex-thread-title windows ...` | 可选的 Windows 启动器，使用独立 app-server 和 `codex --remote`。 |
+
+你不需要手动运行 `hook`。普通 WSL/Linux `codex` 会从 `PATH` 调用标题运行时；
+`windows` 只用于原生 Windows Terminal 会话。
+
+从 0.2.0 之前的 checkout 升级时，需要先安装新二进制，再重新安装插件，让 Codex
+刷新缓存中的 `hooks.json`。新插件不会调用旧的 `ctcodex` 二进制。
 
 ## 本地开发安装
 
@@ -52,13 +87,16 @@ codex plugin marketplace add /absolute/path/to/codex-thread-title
 codex plugin add codex-thread-title@codex-thread-title
 ```
 
-修改插件后，请刷新已配置的 marketplace，重新安装插件，并启动一个新 thread，让 Codex 加载新的插件缓存。
+修改插件后，请刷新已配置的 marketplace，重新安装插件，并启动一个新 thread，让
+Codex 加载新的插件缓存。本地调试二进制时执行 `cargo build --release`，并把
+`target/release/codex-thread-title`（或 `codex-thread-title.exe`）加入 `PATH`。
 
 ## 配置
 
 当当前 Codex provider 及其配置的环境变量可用时，默认模式会使用模型摘要；否则会使用本地标题并继续运行，不产生错误。配置文件可以放在：
 
-`$XDG_CONFIG_HOME/codex-thread-title/config.toml`
+Linux/WSL 使用 `$XDG_CONFIG_HOME/codex-thread-title/config.toml`，Windows 使用
+`%APPDATA%\\codex-thread-title\\config.toml`。
 
 名为 `CODEX_THREAD_TITLE_*` 的环境变量会覆盖配置文件设置。支持的文件配置项见 [`config.example.toml`](config.example.toml)。可配置内容包括标题语言、模型、provider、API base、API key 环境变量名、摘要模式、刷新间隔、标题最大长度和状态保留时间。`auto` 模式会使用第一个存在可用 key 的 Codex provider；没有 key 时回退到本地标题。`local` 模式永远不会发起 provider 请求。
 
@@ -66,24 +104,58 @@ codex plugin add codex-thread-title@codex-thread-title
 
 ## 可选的持久 scheduler
 
-插件会根据 hook 活动自动启动一个持久 scheduler。scheduler 使用数据目录锁保护，因此重复的 hook 事件不会为每个事件创建一个进程。希望使用常驻用户服务的 Linux 用户，可以通过随附的安装器安装 `plugins/codex-thread-title/systemd/` 中的版本化 unit。
+插件会根据 hook 活动自动启动一个持久 `codex-thread-title scheduler`。scheduler 使用跨
+平台数据目录锁保护，因此重复的 hook 事件不会为每个事件创建一个进程。希望使
+用常驻用户服务的 Linux 用户，可以通过随附的安装器安装
+`plugins/codex-thread-title/systemd/` 中的版本化 unit。Windows 不需要服务；每
+次 `codex-thread-title windows` 都会拥有自己的 loopback app-server。
 
 检查本地安装时，可以使用诊断命令：
 
 ```sh
-python3 plugins/codex-thread-title/scripts/codex_thread_title.py doctor --json
+codex-thread-title doctor --json
 ```
+
+安装器替换二进制后会重启已经发现的 managed scheduler。如果手动升级二进制，
+请运行 `codex-thread-title scheduler --restart`，避免常驻进程继续执行旧版本。
 
 ## 开发
 
 ```sh
-python3 -m unittest discover -s tests -p 'test_*.py' -v
-python3 -m compileall -q plugins tests
-ruff check plugins tests
+cargo fmt --all -- --check
+cargo test --locked
+cargo build --release
 ```
 
-插件运行时只使用 Python 标准库。
+运行时不依赖 Python 或 tmux。仓库中仍保留早期 Python 实现，作为已有本地状态迁移
+的参考；实际 hooks 和 Release 只使用 `codex-thread-title`。
 
 ## 数据位置
 
-插件通过 `CODEX_HOME` 读取 Codex 配置和 session 数据，但会把自己的状态、任务、日志、scheduler 锁和 provider 健康数据写入 `PLUGIN_DATA`，或者写入用户状态目录回退位置。运行时数据不会提交到本仓库。`doctor` 命令会打印这两个根目录，便于发现部署路径错误。
+插件通过 `CODEX_HOME` 读取 Codex 配置和 session 数据，但会把自己的状态、任务、日志和 scheduler/claim 锁写入 `PLUGIN_DATA`，或者写入平台用户状态目录回退位置。在该目录下，Rust runtime 会按 `CODEX_HOME`、cwd 和 `CODEX_THREAD_TITLE_RUNTIME` 生成 `workspaces/<hash>/` 分区。运行时数据不会提交到本仓库；`doctor` 命令会打印当前 workspace key 和两个根目录，便于发现部署路径错误。
+
+首次访问时，如果旧的 `thread-title-state/*.json` 中的 cwd 与当前 workspace
+一致，runtime 会把它迁移到新分区，并将原文件移到
+`thread-title-state/migrated/`。
+
+## Windows 模式
+
+从 Windows Terminal 启动 Codex：
+
+```powershell
+codex-thread-title windows
+codex-thread-title windows resume <thread-id>
+```
+
+wrapper 会启动 `codex app-server --listen ws://127.0.0.1:0`，把分配到的
+loopback URL 传给 `codex --remote`，并导出给 hooks。Codex 退出时该 app-server
+也会关闭。普通 WSL `codex` 仍使用 Unix socket daemon；在 WSL 中
+`codex-thread-title windows` 只是可选入口。
+
+`codex-thread-title config ensure-title` 只会在 Codex `[tui].terminal_title` 缺少时补入
+`spinner`、`thread` 和 `project`，已有的 title 字段会保留。
+
+查询默认只看当前 workspace。需要跨 tab/仓库查找时，可使用
+`codex-thread-title list --all`、`codex-thread-title find --all <text>` 或
+`codex-thread-title resume --all <title>`，它们会搜索同一 `PLUGIN_DATA` 下的全部隔离
+workspace。

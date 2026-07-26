@@ -9,6 +9,7 @@ htmlcov/
 venv/
 dist/
 build/
+target/
 *.egg-info/
 .env
 .env.*

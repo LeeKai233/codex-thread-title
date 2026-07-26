@@ -23,9 +23,16 @@ request, refreshes the title as the work changes, and keeps tmux sessions
 legible. In other words, become the lord of your own cyber-farm. Crack your
 whip!
 
-This repository is a Codex plugin and a small repository marketplace. It is
-intended for Linux and WSL with Python 3.11 or newer. tmux is optional, but it
-improves process-to-pane ownership checks.
+This repository is a Codex plugin and a small repository marketplace. The
+runtime is the `codex-thread-title` Rust binary and supports Windows x64, Linux x64, and
+WSL x64. tmux is optional: titles and scheduling work without it, while tmux
+metadata can improve ownership diagnostics on Linux.
+
+Each Codex session is isolated by `CODEX_HOME`, repository path, and an optional
+runtime id. This prevents two Windows Terminal tabs, WSL shells, or checkout
+directories from sharing title state. Windows uses a private loopback
+app-server and the official `codex --remote` client; Linux/WSL keeps the
+existing Unix app-server daemon path.
 
 ## Demo
 
@@ -61,15 +68,46 @@ and can be replayed with `asciinema play demo/thread-title-demo.cast`.
 
 ## Install from GitHub
 
-Add the repository marketplace and install the plugin:
+Install the matching `codex-thread-title` release first. On WSL/Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/LeeKai233/codex-thread-title/main/install.sh | bash
+```
+
+On Windows PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/LeeKai233/codex-thread-title/main/install.ps1 | iex
+```
+
+The installers verify the SHA256 file shipped with each GitHub Release and
+place `codex-thread-title`/`codex-thread-title.exe` in the user-local bin directory. Then add the
+repository marketplace and install the plugin:
 
 ```sh
 codex plugin marketplace add LeeKai233/codex-thread-title
 codex plugin add codex-thread-title@codex-thread-title
 ```
 
-Open `/hooks` in Codex, review and trust the two command hooks, then start a
-new thread. Plugin-bundled hooks are not trusted automatically after install.
+Open `/hooks` in Codex, review and trust the two `codex-thread-title` command hooks, then
+start a new thread. Plugin-bundled hooks are not trusted automatically after
+install.
+
+The command names have separate jobs:
+
+| Command | Role |
+| --- | --- |
+| `codex-thread-title hook ...` | The hook runtime that Codex starts for `UserPromptSubmit` and `Stop`. |
+| `codex-thread-title scheduler` | The background worker started by the hooks. |
+| `codex-thread-title windows ...` | An optional Windows launcher; it starts `codex --remote` with a private app-server. |
+
+You do not run the `hook` command manually. A normal WSL/Linux `codex` session uses
+the hook runtime from `PATH`; the `windows` command is only for native Windows
+Terminal sessions.
+
+After upgrading from a pre-0.2.0 checkout, install the new binary and reinstall
+the plugin so Codex refreshes its cached `hooks.json`. The old `ctcodex` binary
+is not used by the new plugin.
 
 ## Local development install
 
@@ -81,7 +119,9 @@ codex plugin add codex-thread-title@codex-thread-title
 ```
 
 After changing the plugin, refresh the configured marketplace, reinstall the
-plugin, and start a new thread so Codex loads the new plugin cache.
+plugin, and start a new thread so Codex loads the new plugin cache. For local
+binary development, use `cargo build --release` and put
+`target/release/codex-thread-title` (or `codex-thread-title.exe`) on `PATH`.
 
 ## Configuration
 
@@ -89,7 +129,8 @@ The default mode uses a model summary when the active Codex provider and its
 configured environment key are available. Otherwise it uses a local title and
 continues without an error. Settings can be placed in:
 
-`$XDG_CONFIG_HOME/codex-thread-title/config.toml`
+`$XDG_CONFIG_HOME/codex-thread-title/config.toml` on Linux/WSL, or
+`%APPDATA%\\codex-thread-title\\config.toml` on Windows.
 
 Environment variables named `CODEX_THREAD_TITLE_*` override file settings.
 See [`config.example.toml`](config.example.toml) for the supported file keys.
@@ -105,32 +146,67 @@ are read from the environment only.
 
 ## Optional persistent scheduler
 
-The plugin automatically starts one persistent scheduler from hook activity.
-The scheduler is guarded by a data-directory lock, so repeated hook events do
-not create a process per event. Linux users who prefer an always-on user
-service can install the versioned unit from
-`plugins/codex-thread-title/systemd/` with the included installer.
+The plugin automatically starts one persistent `codex-thread-title scheduler` from hook
+activity. The scheduler is guarded by a cross-platform data-directory lock, so
+repeated hook events do not create a process per event. Linux users who prefer
+an always-on user service can install the versioned unit from
+`plugins/codex-thread-title/systemd/` with the included installer. Windows does
+not require a service: each `codex-thread-title windows` owns its loopback app-server.
 
 Use the diagnostic command when checking a local installation:
 
 ```sh
-python3 plugins/codex-thread-title/scripts/codex_thread_title.py doctor --json
+codex-thread-title doctor --json
 ```
+
+The installers restart any managed scheduler after replacing the binary. If you
+upgrade a binary manually, run `codex-thread-title scheduler --restart` so the
+long-lived process does not keep executing the previous release.
 
 ## Development
 
 ```sh
-python3 -m unittest discover -s tests -p 'test_*.py' -v
-python3 -m compileall -q plugins tests
-ruff check plugins tests
+cargo fmt --all -- --check
+cargo test --locked
+cargo build --release
 ```
 
-The plugin uses only the Python standard library at runtime.
+The runtime has no Python or tmux dependency. The repository still contains
+the earlier Python implementation as a migration reference for existing local
+state; hooks and releases use only `codex-thread-title`.
 
 ## Data locations
 
 The plugin reads Codex configuration and session data through `CODEX_HOME`,
-but writes its own state, jobs, logs, scheduler lock, and provider health data
-under `PLUGIN_DATA` or the user state fallback. Runtime data is never
-committed to this repository. The `doctor` command prints both roots so a
-misplaced deployment is visible.
+but writes its own state, jobs, logs, and scheduler/claim locks
+under `PLUGIN_DATA` or the platform user-state fallback. Within that directory
+the Rust runtime uses `workspaces/<hash>/` partitions derived from
+`CODEX_HOME`, cwd, and `CODEX_THREAD_TITLE_RUNTIME`. Runtime data is never
+committed to this repository. The `doctor` command prints the active workspace
+key and both roots so a misplaced deployment is visible.
+
+On first access, a legacy `thread-title-state/*.json` file whose cwd matches
+the current workspace is copied into the new partition and moved under
+`thread-title-state/migrated/`.
+
+## Windows mode
+
+Use the wrapper when starting Codex from Windows Terminal:
+
+```powershell
+codex-thread-title windows
+codex-thread-title windows resume <thread-id>
+```
+
+The wrapper starts `codex app-server --listen ws://127.0.0.1:0`, passes its
+assigned loopback URL to `codex --remote`, and exports it to hooks. Closing the
+Codex process also closes that app-server. A normal WSL `codex` command keeps
+using the existing Unix socket daemon; `codex-thread-title windows` is optional there.
+
+`codex-thread-title config ensure-title` adds `spinner`, `thread`, and `project` only when
+they are missing from Codex's `[tui].terminal_title`; existing title fields are
+preserved.
+
+Queries are workspace-local by default. Use `codex-thread-title list --all`,
+`codex-thread-title find --all <text>`, or `codex-thread-title resume --all <title>` when you need to
+search every isolated tab/repository under the same `PLUGIN_DATA` root.

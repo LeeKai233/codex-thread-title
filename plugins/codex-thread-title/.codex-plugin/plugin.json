@@ -1,7 +1,7 @@
 {
   "name": "codex-thread-title",
-  "version": "0.1.0",
-  "description": "Human-readable Codex thread titles with local fallback and optional periodic summaries.",
+  "version": "0.2.0",
+  "description": "Readable Codex thread titles with local fallback and periodic refresh.",
   "author": {
     "name": "LeeKai233",
     "url": "https://github.com/LeeKai233"
@@ -11,21 +11,25 @@
   "license": "MIT",
   "keywords": [
     "codex",
-    "hooks",
     "thread-title",
-    "tmux",
-    "productivity"
+    "windows",
+    "wsl",
+    "cross-platform"
   ],
+  "hooks": "./hooks/hooks.json",
   "interface": {
     "displayName": "Codex Thread Title",
     "shortDescription": "Keep Codex thread titles readable and current.",
-    "longDescription": "Names Codex threads from the first user request and optionally refreshes the title as the active work changes.",
+    "longDescription": "Names Codex threads from the first user request and refreshes the title as the active work changes.",
     "developerName": "LeeKai233",
     "category": "Productivity",
     "capabilities": [
       "Read",
-      "Write"
+      "Write",
+      "Interactive"
     ],
-    "defaultPrompt": "Keep this Codex thread title readable and current."
+    "defaultPrompt": [
+      "Keep this Codex thread title readable and current."
+    ]
   }
 }

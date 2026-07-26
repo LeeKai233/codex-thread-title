@@ -1,7 +1,7 @@
 [project]
 name = "codex-thread-title"
-version = "0.1.0"
-description = "A Codex plugin for readable, periodically refreshed thread titles."
+version = "0.2.0"
+description = "Codex Thread Title compatibility tooling; the runtime is the codex-thread-title Rust binary."
 requires-python = ">=3.11"
 dependencies = []
 

@@ -6,7 +6,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$PLUGIN_ROOT/scripts/codex_thread_title.py\" hook user-prompt",
+            "command": "codex-thread-title hook user-prompt",
+            "commandWindows": "codex-thread-title.exe hook user-prompt",
             "timeout": 5,
             "statusMessage": "Naming thread"
           }
@@ -18,7 +19,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$PLUGIN_ROOT/scripts/codex_thread_title.py\" hook stop",
+            "command": "codex-thread-title hook stop",
+            "commandWindows": "codex-thread-title.exe hook stop",
             "timeout": 5,
             "statusMessage": "Updating thread title"
           }
