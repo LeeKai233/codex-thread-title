@@ -15,7 +15,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use toml::Value as TomlValue;
 
 #[cfg(unix)]
@@ -478,7 +478,13 @@ fn process_alive(pid: u32) -> bool {
     }
     #[cfg(unix)]
     {
-        Path::new(&format!("/proc/{pid}")).exists()
+        let Ok(text) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some((_, fields)) = text.rsplit_once(") ") else {
+            return false;
+        };
+        !matches!(fields.split_whitespace().next(), Some("Z" | "X" | "x"))
     }
     #[cfg(windows)]
     {
@@ -513,6 +519,456 @@ fn process_start_time(pid: u32) -> Option<String> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PaneCandidate {
+    id: String,
+    pid: u32,
+    start_time: String,
+    tty: String,
+    cwd: PathBuf,
+    title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProcessCandidate {
+    pid: u32,
+    start_time: String,
+    tty: String,
+    cwd: PathBuf,
+    argv: Vec<String>,
+    ancestors: Vec<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OwnerCandidate {
+    process: ProcessCandidate,
+    pane: Option<PaneCandidate>,
+}
+
+const OWNER_IDENTITY_FIELDS: [&str; 5] = [
+    "tmux_pane_id",
+    "tmux_pane_pid",
+    "tmux_pane_pid_start_time",
+    "owner_pid",
+    "owner_pid_start_time",
+];
+
+fn valid_tmux_pane_id(value: &str) -> bool {
+    let mut chars = value.chars();
+    matches!(chars.next(), Some('%'))
+        && chars.next().is_some()
+        && chars.all(|character| character.is_ascii_digit())
+}
+
+fn command_output_bounded(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let output = child.wait_with_output().ok()?;
+                return output.status.success().then_some(output);
+            }
+            Ok(None) if started.elapsed() < timeout => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn process_tty(pid: u32) -> String {
+    #[cfg(unix)]
+    {
+        for fd in ["0", "1", "2"] {
+            let Ok(value) = fs::read_link(format!("/proc/{pid}/fd/{fd}")) else {
+                continue;
+            };
+            let value = value.to_string_lossy();
+            if value.starts_with("/dev/pts/") {
+                return value.trim_end_matches(" (deleted)").to_string();
+            }
+        }
+    }
+    let _ = pid;
+    String::new()
+}
+
+fn is_codex_argv(argv: &[String]) -> bool {
+    let executable = argv
+        .first()
+        .map(|value| value.trim_matches(['"', '\'']))
+        .and_then(|value| Path::new(value).file_name())
+        .map(|value| value.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        executable.as_str(),
+        "codex" | "codex.exe" | "codex-linux-sandbox"
+    ) && !argv.iter().skip(1).any(|value| {
+        Path::new(value)
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("app-server"))
+    })
+}
+
+fn process_ancestor_ids(pid: u32, limit: usize) -> Vec<u32> {
+    let mut ancestors = Vec::new();
+    let mut current = pid;
+    for _ in 0..limit {
+        if current == 0 || ancestors.contains(&current) {
+            break;
+        }
+        ancestors.push(current);
+        let Some(parent) = parent_process_id(current) else {
+            break;
+        };
+        current = parent;
+    }
+    ancestors
+}
+
+fn process_candidate(pid: u32) -> Option<ProcessCandidate> {
+    let argv = scheduler_command_line(pid);
+    if !is_codex_argv(&argv) {
+        return None;
+    }
+    Some(ProcessCandidate {
+        pid,
+        start_time: process_start_time(pid)?,
+        tty: process_tty(pid),
+        cwd: process_cwd(pid)?,
+        argv,
+        ancestors: process_ancestor_ids(pid, 32),
+    })
+}
+
+fn tmux_pane_identity(pane_id: &str) -> Option<PaneCandidate> {
+    if !valid_tmux_pane_id(pane_id) {
+        return None;
+    }
+    let format = "#{pane_id}\t#{pane_pid}\t#{pane_tty}\t#{pane_current_path}\t#{pane_title}";
+    let output = command_output_bounded(
+        "tmux",
+        &["display-message", "-p", "-t", pane_id, format],
+        Duration::from_secs(1),
+    )?;
+    let line = String::from_utf8_lossy(&output.stdout);
+    let values = line
+        .trim_end_matches(['\r', '\n'])
+        .splitn(5, '\t')
+        .collect::<Vec<_>>();
+    if values.len() != 5 || values[0] != pane_id {
+        return None;
+    }
+    let pid = values[1].parse::<u32>().ok()?;
+    let start_time = process_start_time(pid).unwrap_or_default();
+    Some(PaneCandidate {
+        id: values[0].to_string(),
+        pid,
+        start_time,
+        tty: values[2].to_string(),
+        cwd: PathBuf::from(values[3]),
+        title: values[4].to_string(),
+    })
+}
+
+fn tmux_pane_catalog() -> Vec<PaneCandidate> {
+    let format = "#{pane_id}\t#{pane_pid}\t#{pane_tty}\t#{pane_current_path}\t#{pane_title}";
+    let Some(output) = command_output_bounded(
+        "tmux",
+        &["list-panes", "-a", "-F", format],
+        Duration::from_secs(1),
+    ) else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let values = line.splitn(5, '\t').collect::<Vec<_>>();
+            if values.len() != 5 || !valid_tmux_pane_id(values[0]) {
+                return None;
+            }
+            let pid = values[1].parse::<u32>().ok()?;
+            let start_time = process_start_time(pid).unwrap_or_default();
+            Some(PaneCandidate {
+                id: values[0].to_string(),
+                pid,
+                start_time,
+                tty: values[2].to_string(),
+                cwd: PathBuf::from(values[3]),
+                title: values[4].to_string(),
+            })
+        })
+        .collect()
+}
+
+fn tmux_pane_for_tty(tty: &str) -> String {
+    if tty.is_empty() {
+        return String::new();
+    }
+    let Some(output) = command_output_bounded(
+        "tmux",
+        &["list-panes", "-a", "-F", "#{pane_id}\t#{pane_tty}"],
+        Duration::from_secs(1),
+    ) else {
+        return String::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| {
+            let (pane_id, pane_tty) = line.split_once('\t')?;
+            (pane_tty == tty && valid_tmux_pane_id(pane_id)).then(|| pane_id.to_string())
+        })
+        .unwrap_or_default()
+}
+
+fn runtime_tty() -> String {
+    process_ancestor_ids(std::process::id(), 32)
+        .into_iter()
+        .map(process_tty)
+        .find(|tty| !tty.is_empty())
+        .unwrap_or_default()
+}
+
+fn codex_process_catalog() -> Vec<ProcessCandidate> {
+    #[cfg(unix)]
+    {
+        fs::read_dir("/proc")
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+            .filter_map(process_candidate)
+            .collect()
+    }
+    #[cfg(not(unix))]
+    {
+        Vec::new()
+    }
+}
+
+fn path_matches_cwd(candidate: &Path, cwd: &Path, allow_parent: bool) -> bool {
+    let candidate = canonical_or_absolute(candidate);
+    let cwd = canonical_or_absolute(cwd);
+    candidate == cwd || (allow_parent && candidate.starts_with(&cwd))
+}
+
+fn owner_pane_for_process(
+    process: &ProcessCandidate,
+    panes: &[PaneCandidate],
+) -> Option<PaneCandidate> {
+    let matches = panes
+        .iter()
+        .filter(|pane| {
+            !process.tty.is_empty()
+                && pane.tty == process.tty
+                && process.ancestors.contains(&pane.pid)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if matches.len() == 1 {
+        matches.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn owner_from_process(
+    process: ProcessCandidate,
+    preferred_pane: Option<PaneCandidate>,
+    panes: &[PaneCandidate],
+) -> OwnerCandidate {
+    OwnerCandidate {
+        pane: preferred_pane.or_else(|| owner_pane_for_process(&process, panes)),
+        process,
+    }
+}
+
+fn select_runtime_owner(
+    session_id: &str,
+    cwd: &Path,
+    preferred_pane: Option<PaneCandidate>,
+    panes: &[PaneCandidate],
+    processes: &[ProcessCandidate],
+) -> Option<OwnerCandidate> {
+    let processes = processes
+        .iter()
+        .filter(|process| is_codex_argv(&process.argv))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut all_panes = panes.to_vec();
+    if let Some(pane) = preferred_pane.as_ref() {
+        if !all_panes.iter().any(|value| value.id == pane.id) {
+            all_panes.push(pane.clone());
+        }
+    }
+
+    let mut pane_matches = processes
+        .iter()
+        .filter(|process| {
+            preferred_pane.as_ref().is_some_and(|pane| {
+                process.ancestors.contains(&pane.pid) && path_matches_cwd(&process.cwd, cwd, true)
+            })
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if pane_matches.len() > 1 && !session_id.is_empty() {
+        let hinted = pane_matches
+            .iter()
+            .filter(|process| process.argv.iter().any(|value| value == session_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        if hinted.len() == 1 {
+            pane_matches = hinted;
+        }
+    }
+    if pane_matches.len() == 1 {
+        return Some(owner_from_process(
+            pane_matches.remove(0),
+            preferred_pane,
+            &all_panes,
+        ));
+    }
+
+    let hinted = processes
+        .iter()
+        .filter(|process| {
+            !session_id.is_empty()
+                && process.argv.iter().any(|value| value == session_id)
+                && path_matches_cwd(&process.cwd, cwd, true)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if hinted.len() == 1 {
+        return Some(owner_from_process(hinted[0].clone(), None, &all_panes));
+    }
+
+    let titled = if !session_id.is_empty() {
+        processes
+            .iter()
+            .filter(|process| {
+                path_matches_cwd(&process.cwd, cwd, true)
+                    && all_panes.iter().any(|pane| {
+                        pane.tty == process.tty
+                            && pane
+                                .title
+                                .to_ascii_lowercase()
+                                .contains(&session_id.to_ascii_lowercase())
+                    })
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    if titled.len() == 1 {
+        return Some(owner_from_process(titled[0].clone(), None, &all_panes));
+    }
+
+    let exact = processes
+        .iter()
+        .filter(|process| path_matches_cwd(&process.cwd, cwd, false))
+        .cloned()
+        .collect::<Vec<_>>();
+    if exact.len() == 1 {
+        return Some(owner_from_process(exact[0].clone(), None, &all_panes));
+    }
+    if exact.is_empty() {
+        let parents = processes
+            .iter()
+            .filter(|process| path_matches_cwd(&process.cwd, cwd, true))
+            .cloned()
+            .collect::<Vec<_>>();
+        if parents.len() == 1 {
+            return Some(owner_from_process(parents[0].clone(), None, &all_panes));
+        }
+    }
+    None
+}
+
+fn runtime_ancestor_owner(session_id: &str, cwd: &Path) -> Option<OwnerCandidate> {
+    let ids = process_ancestor_ids(std::process::id(), 32);
+    for pid in ids.into_iter().skip(1) {
+        let Some(process) = process_candidate(pid) else {
+            continue;
+        };
+        if !path_matches_cwd(&process.cwd, cwd, true) {
+            continue;
+        }
+        if !session_id.is_empty() && process.argv.iter().any(|value| value == session_id) {
+            return Some(owner_from_process(process, None, &tmux_pane_catalog()));
+        }
+        return Some(owner_from_process(process, None, &tmux_pane_catalog()));
+    }
+    None
+}
+
+fn discover_runtime_owner(
+    session_id: &str,
+    cwd: &Path,
+    preferred_pane_id: &str,
+) -> Option<OwnerCandidate> {
+    let preferred_pane = if valid_tmux_pane_id(preferred_pane_id) {
+        tmux_pane_identity(preferred_pane_id)
+    } else {
+        None
+    };
+    let panes = tmux_pane_catalog();
+    let processes = codex_process_catalog();
+    select_runtime_owner(session_id, cwd, preferred_pane, &panes, &processes)
+}
+
+fn apply_owner_candidate(state: &mut Object, owner: &OwnerCandidate) {
+    set_number(state, "owner_pid", owner.process.pid as f64);
+    set_string(state, "owner_pid_start_time", &owner.process.start_time);
+    if let Some(pane) = &owner.pane {
+        set_string(state, "tmux_pane_id", &pane.id);
+        set_number(state, "tmux_pane_pid", pane.pid as f64);
+        set_string(state, "tmux_pane_pid_start_time", &pane.start_time);
+    } else {
+        for key in ["tmux_pane_id", "tmux_pane_pid", "tmux_pane_pid_start_time"] {
+            state.remove(key);
+        }
+    }
+}
+
+#[cfg(test)]
+fn owner_candidate_matches_state(owner: &OwnerCandidate, state: &Object) -> bool {
+    if owner.process.pid as i64 != value_i64(state, "owner_pid")
+        || owner.process.start_time != value_string(state, "owner_pid_start_time")
+    {
+        return false;
+    }
+    match &owner.pane {
+        Some(pane) => {
+            pane.id == value_string(state, "tmux_pane_id")
+                && pane.pid as i64 == value_i64(state, "tmux_pane_pid")
+                && pane.start_time == value_string(state, "tmux_pane_pid_start_time")
+        }
+        None => value_string(state, "tmux_pane_id").is_empty(),
+    }
+}
+
 fn process_identity_alive(state: &Object) -> bool {
     let pid = value_i64(state, "owner_pid");
     if pid <= 0 || pid > u32::MAX as i64 {
@@ -522,8 +978,34 @@ fn process_identity_alive(state: &Object) -> bool {
     if !process_alive(pid) {
         return false;
     }
+    let argv = scheduler_command_line(pid);
+    if !argv.is_empty() && !is_codex_argv(&argv) {
+        return false;
+    }
     let expected = value_string(state, "owner_pid_start_time");
-    expected.is_empty() || process_start_time(pid).is_none_or(|actual| actual == expected)
+    if !expected.is_empty() && process_start_time(pid).is_none_or(|actual| actual != expected) {
+        return false;
+    }
+    let expected_cwd = value_string(state, "cwd");
+    if !expected_cwd.is_empty()
+        && process_cwd(pid)
+            .is_some_and(|actual| !path_matches_cwd(&actual, Path::new(&expected_cwd), true))
+    {
+        return false;
+    }
+    let pane_id = value_string(state, "tmux_pane_id");
+    if pane_id.is_empty() {
+        return true;
+    }
+    let pane_pid = value_i64(state, "tmux_pane_pid");
+    let pane_start = value_string(state, "tmux_pane_pid_start_time");
+    if pane_pid <= 0 || pane_pid > u32::MAX as i64 || pane_start.is_empty() {
+        return false;
+    }
+    let Some(pane) = tmux_pane_identity(&pane_id) else {
+        return false;
+    };
+    pane.id == pane_id && pane.pid == pane_pid as u32 && pane.start_time == pane_start
 }
 
 fn parent_process_id(pid: u32) -> Option<u32> {
@@ -568,59 +1050,13 @@ fn process_cwd(pid: u32) -> Option<PathBuf> {
     }
 }
 
-fn is_codex_cli_process(pid: u32, session_id: &str, cwd: &Path) -> bool {
-    let argv = scheduler_command_line(pid);
-    let executable = argv
-        .first()
-        .map(|value| value.trim_matches(['"', '\'']))
-        .and_then(|value| Path::new(value).file_name())
-        .map(|value| value.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    matches!(executable.as_str(), "codex" | "codex.exe")
-        && !argv.iter().any(|value| value == "app-server")
-        && (session_id.is_empty() || argv.iter().any(|value| value == session_id))
-        && process_cwd(pid).is_some_and(|value| canonical_or_absolute(&value) == *cwd)
-}
-
 fn find_codex_process(session_id: &str, cwd: &Path) -> Option<u32> {
-    #[cfg(unix)]
-    {
-        let mut candidates = fs::read_dir("/proc")
-            .ok()?
-            .filter_map(Result::ok)
-            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-            .filter(|pid| is_codex_cli_process(*pid, session_id, cwd))
-            .collect::<Vec<_>>();
-        candidates.sort_unstable();
-        candidates.pop()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (session_id, cwd);
-        None
-    }
+    discover_runtime_owner(session_id, cwd, "").map(|owner| owner.process.pid)
 }
 
 fn runtime_owner_pid(session_id: &str, cwd: &Path) -> u32 {
-    let mut candidate = std::process::id();
-    for _ in 0..8 {
-        let Some(parent) = parent_process_id(candidate) else {
-            break;
-        };
-        let argv = scheduler_command_line(parent);
-        let executable = argv
-            .first()
-            .map(|value| value.trim_matches(['"', '\'']))
-            .and_then(|value| Path::new(value).file_name())
-            .map(|value| value.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        if matches!(executable.as_str(), "codex" | "codex.exe")
-            && !argv.iter().any(|value| value == "app-server")
-            && (session_id.is_empty() || argv.iter().any(|value| value == session_id))
-        {
-            return parent;
-        }
-        candidate = parent;
+    if let Some(owner) = runtime_ancestor_owner(session_id, cwd) {
+        return owner.process.pid;
     }
     find_codex_process(session_id, cwd).unwrap_or_else(std::process::id)
 }
@@ -895,6 +1331,9 @@ fn owner_snapshot(state: &Object) -> Object {
     let mut owner = Object::new();
     for key in [
         "runtime",
+        "tmux_pane_id",
+        "tmux_pane_pid",
+        "tmux_pane_pid_start_time",
         "owner_pid",
         "owner_pid_start_time",
         "cwd",
@@ -920,6 +1359,17 @@ fn event_workspace(payload: &Object) -> Workspace {
     Workspace::for_cwd(event_cwd(payload))
 }
 
+fn recover_owner_with_resolver(
+    state: &mut Object,
+    resolver: &dyn Fn(&Object) -> Option<OwnerCandidate>,
+) -> bool {
+    let Some(owner) = resolver(state) else {
+        return false;
+    };
+    apply_owner_candidate(state, &owner);
+    true
+}
+
 fn capture_owner(state: &mut Object) {
     set_string(
         state,
@@ -928,16 +1378,44 @@ fn capture_owner(state: &mut Object) {
     );
     let session_id = value_string(state, "session_id");
     let cwd = PathBuf::from(value_string(state, "cwd"));
+    let pane_id = env::var("TMUX_PANE")
+        .ok()
+        .filter(|value| valid_tmux_pane_id(value))
+        .or_else(|| {
+            let tty = runtime_tty();
+            let pane = tmux_pane_for_tty(&tty);
+            (!pane.is_empty()).then_some(pane)
+        })
+        .unwrap_or_default();
+    let resolver = |_: &Object| discover_runtime_owner(&session_id, &cwd, &pane_id);
+    if let Some(owner) = runtime_ancestor_owner(&session_id, &cwd).or_else(|| resolver(state)) {
+        apply_owner_candidate(state, &owner);
+        return;
+    }
+
+    // Keep the historical PID fallback for environments where process
+    // inspection is unavailable. A later scheduler scan can recover from a
+    // pane identity if one was captured above.
     let owner_pid = runtime_owner_pid(&session_id, &cwd);
     set_number(state, "owner_pid", owner_pid as f64);
     if let Some(start_time) = process_start_time(owner_pid) {
         set_string(state, "owner_pid_start_time", start_time);
+    } else {
+        state.remove("owner_pid_start_time");
     }
-    if let Ok(pane) = env::var("TMUX_PANE") {
-        if !pane.is_empty() {
-            set_string(state, "tmux_pane_id", pane);
-        }
+    if let Some(pane) = tmux_pane_identity(&pane_id) {
+        set_string(state, "tmux_pane_id", pane.id);
+        set_number(state, "tmux_pane_pid", pane.pid as f64);
+        set_string(state, "tmux_pane_pid_start_time", pane.start_time);
     }
+}
+
+fn recover_runtime_owner(state: &mut Object) -> bool {
+    let session_id = value_string(state, "session_id");
+    let cwd = PathBuf::from(value_string(state, "cwd"));
+    let pane_id = value_string(state, "tmux_pane_id");
+    let resolver = |_: &Object| discover_runtime_owner(&session_id, &cwd, &pane_id);
+    recover_owner_with_resolver(state, &resolver)
 }
 
 fn activity_epoch(state: &Object) -> f64 {
@@ -962,8 +1440,13 @@ fn expire_abandoned_turn(
         if activity <= 0.0 || now - activity < settings.idle_lease {
             return None;
         }
-        if process_identity_alive(state) {
-            return None;
+        if !process_identity_alive(state) {
+            // A hook can record its own short-lived PID while the Codex
+            // process and pane remain alive. Recover those identities before
+            // treating the turn as abandoned.
+            if recover_runtime_owner(state) && process_identity_alive(state) {
+                return None;
+            }
         }
         set_bool(state, "active_turn", false);
         set_string(state, "active_turn_id", "");
@@ -1881,6 +2364,20 @@ fn read_job_dialogue(_ws: &Workspace, job: &Object, state: &Object) -> String {
     String::new()
 }
 
+fn owner_snapshot_matches(state: &Object, job: &Object) -> bool {
+    let Some(owner) = job.get("owner").and_then(Value::as_object) else {
+        return true;
+    };
+    if owner.is_empty() {
+        return true;
+    }
+    OWNER_IDENTITY_FIELDS.iter().all(|field| {
+        owner
+            .get(*field)
+            .is_none_or(|expected| state.get(*field) == Some(expected))
+    })
+}
+
 fn claim_matches(state: &Object, job: &Object) -> bool {
     let kind = value_string(job, "kind");
     let field = if kind == "first-summary" {
@@ -1890,7 +2387,9 @@ fn claim_matches(state: &Object, job: &Object) -> bool {
     };
     let queued = parse_epoch(state.get(field));
     let claimed = parse_epoch(job.get("claimed_at"));
-    queued > 0.0 && (claimed <= 0.0 || (queued - claimed).abs() < 0.01)
+    queued > 0.0
+        && (claimed <= 0.0 || (queued - claimed).abs() < 0.01)
+        && owner_snapshot_matches(state, job)
 }
 
 fn job_is_current(state: &mut Object, job: &Object) -> bool {
@@ -2213,7 +2712,13 @@ fn query_entries(all: bool) -> Vec<Object> {
     unique
 }
 
-fn claim_state_job(ws: &Workspace, session: &str, now: f64) -> io::Result<Option<Object>> {
+fn claim_state_job_with_hooks(
+    ws: &Workspace,
+    session: &str,
+    now: f64,
+    resolver: &dyn Fn(&Object) -> Option<OwnerCandidate>,
+    alive: &dyn Fn(&Object) -> bool,
+) -> io::Result<Option<Object>> {
     if !session_id_valid(session) {
         return Ok(None);
     }
@@ -2223,10 +2728,9 @@ fn claim_state_job(ws: &Workspace, session: &str, now: f64) -> io::Result<Option
         if !value_bool(state, "root_initialized") || !value_bool(state, "active_turn") {
             return None;
         }
-        // A dead owner may still be within the idle lease, but it must not
-        // receive another provider request while the scheduler waits for the
-        // lease to expire and closes the abandoned turn.
-        if !process_identity_alive(state) {
+        // A hook can leave a stale owner PID while its Codex pane is still
+        // alive. Refresh the owner before declining a due periodic job.
+        if !alive(state) && (!recover_owner_with_resolver(state, resolver) || !alive(state)) {
             return None;
         }
         if value_i64(state, "summary_blocked_generation") > 0
@@ -2282,6 +2786,17 @@ fn claim_state_job(ws: &Workspace, session: &str, now: f64) -> io::Result<Option
     })?;
     rebuild_index(ws, &state)?;
     Ok(job)
+}
+
+fn claim_state_job(ws: &Workspace, session: &str, now: f64) -> io::Result<Option<Object>> {
+    let resolver = |state: &Object| {
+        let session_id = value_string(state, "session_id");
+        let cwd = PathBuf::from(value_string(state, "cwd"));
+        let pane_id = value_string(state, "tmux_pane_id");
+        discover_runtime_owner(&session_id, &cwd, &pane_id)
+    };
+    let alive = |state: &Object| process_identity_alive(state);
+    claim_state_job_with_hooks(ws, session, now, &resolver, &alive)
 }
 
 fn scheduler_scan(ws: &Workspace) -> io::Result<usize> {
@@ -3511,6 +4026,76 @@ mod tests {
         assert_eq!(frame, b"ok");
     }
 
+    fn fake_pane() -> PaneCandidate {
+        PaneCandidate {
+            id: "%5".to_string(),
+            pid: 77,
+            start_time: "pane-start".to_string(),
+            tty: "/dev/pts/5".to_string(),
+            cwd: PathBuf::from("/workspace"),
+            title: "codex".to_string(),
+        }
+    }
+
+    fn fake_codex(pid: u32, start_time: &str, ancestors: Vec<u32>) -> ProcessCandidate {
+        ProcessCandidate {
+            pid,
+            start_time: start_time.to_string(),
+            tty: "/dev/pts/5".to_string(),
+            cwd: PathBuf::from("/workspace"),
+            argv: vec!["/usr/bin/codex".to_string()],
+            ancestors,
+        }
+    }
+
+    #[test]
+    fn pane_lineage_replaces_a_transient_hook_pid_with_codex() {
+        let pane = fake_pane();
+        let owner = select_runtime_owner(
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            Path::new("/workspace"),
+            Some(pane.clone()),
+            std::slice::from_ref(&pane),
+            &[fake_codex(123, "codex-start", vec![123, 77])],
+        )
+        .expect("pane lineage should identify Codex");
+        assert_eq!(owner.process.pid, 123);
+        assert_eq!(owner.pane, Some(pane));
+    }
+
+    #[test]
+    fn pane_and_codex_start_time_mismatch_rejects_pid_reuse() {
+        let owner = OwnerCandidate {
+            process: fake_codex(123, "codex-new", vec![123, 77]),
+            pane: Some(fake_pane()),
+        };
+        let mut state = Object::new();
+        set_number(&mut state, "owner_pid", 123.0);
+        set_string(&mut state, "owner_pid_start_time", "codex-old");
+        set_string(&mut state, "tmux_pane_id", "%5");
+        set_number(&mut state, "tmux_pane_pid", 77.0);
+        set_string(&mut state, "tmux_pane_pid_start_time", "pane-start");
+        assert!(!owner_candidate_matches_state(&owner, &state));
+
+        set_string(&mut state, "owner_pid_start_time", "codex-new");
+        set_string(&mut state, "tmux_pane_pid_start_time", "pane-reused");
+        assert!(!owner_candidate_matches_state(&owner, &state));
+    }
+
+    #[test]
+    fn no_tmux_fallback_selects_the_unique_codex_by_cwd() {
+        let owner = select_runtime_owner(
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            Path::new("/workspace"),
+            None,
+            &[],
+            &[fake_codex(123, "codex-start", vec![123])],
+        )
+        .expect("cwd fallback should identify Codex");
+        assert_eq!(owner.process.pid, 123);
+        assert!(owner.pane.is_none());
+    }
+
     fn test_settings() -> Settings {
         Settings {
             language: "zh-CN".to_string(),
@@ -3611,6 +4196,104 @@ mod tests {
             .expect("claim state")
             .is_none());
         fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[test]
+    fn stale_owner_recovery_allows_a_due_periodic_job() {
+        let root = test_temp_dir("stale-owner-recovery");
+        let ws = Workspace::from_root_key(&root, "workspace");
+        let session = "55555555-5555-5555-5555-555555555555";
+        let now = now_epoch();
+        let owner = OwnerCandidate {
+            process: fake_codex(123, "codex-current", vec![123, 77]),
+            pane: Some(fake_pane()),
+        };
+        let mut state = Object::new();
+        set_string(&mut state, "session_id", session);
+        set_string(&mut state, "workspace_key", &ws.key);
+        set_string(&mut state, "cwd", "/workspace");
+        set_bool(&mut state, "root_initialized", true);
+        set_bool(&mut state, "active_turn", true);
+        set_string(&mut state, "first_user_prompt", "继续更新标题");
+        set_number(&mut state, "content_generation", 2.0);
+        set_number(&mut state, "first_summary_at", now - SUMMARY_INTERVAL - 1.0);
+        set_number(&mut state, "last_summary_at", 0.0);
+        set_number(&mut state, "owner_pid", 999.0);
+        set_string(&mut state, "owner_pid_start_time", "hook-start");
+        set_string(&mut state, "tmux_pane_id", "%5");
+        set_number(&mut state, "tmux_pane_pid", 77.0);
+        set_string(&mut state, "tmux_pane_pid_start_time", "pane-start");
+        ensure_state_fields(&mut state);
+        atomic_write(&ws.state_path(session), &Value::Object(state)).expect("write state");
+
+        let resolver_owner = owner.clone();
+        let resolver = move |_: &Object| Some(resolver_owner.clone());
+        let alive = |value: &Object| owner_candidate_matches_state(&owner, value);
+        let job = claim_state_job_with_hooks(&ws, session, now, &resolver, &alive)
+            .expect("claim state")
+            .expect("periodic job should be created");
+        assert_eq!(value_string(&job, "kind"), "periodic-summary");
+        let state = load_state(&ws, session);
+        assert_eq!(value_i64(&state, "owner_pid"), 123);
+        assert_eq!(
+            value_string(&state, "owner_pid_start_time"),
+            "codex-current"
+        );
+        assert_eq!(value_string(&state, "tmux_pane_id"), "%5");
+        assert_eq!(
+            value_string(
+                job.get("owner")
+                    .and_then(Value::as_object)
+                    .unwrap_or(&Object::new()),
+                "owner_pid_start_time"
+            ),
+            "codex-current"
+        );
+        fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[test]
+    fn owner_snapshot_prevents_a_stale_worker_overwrite() {
+        let owner = OwnerCandidate {
+            process: fake_codex(123, "codex-new", vec![123, 77]),
+            pane: Some(fake_pane()),
+        };
+        let mut state = Object::new();
+        set_string(
+            &mut state,
+            "session_id",
+            "77777777-7777-7777-7777-777777777777",
+        );
+        set_bool(&mut state, "root_initialized", true);
+        set_bool(&mut state, "active_turn", true);
+        set_number(&mut state, "content_generation", 3.0);
+        set_number(&mut state, "summary_queued_at", 10.0);
+        set_number(&mut state, "owner_pid", 123.0);
+        set_string(&mut state, "owner_pid_start_time", "codex-old");
+        set_string(&mut state, "tmux_pane_id", "%5");
+        set_number(&mut state, "tmux_pane_pid", 77.0);
+        set_string(&mut state, "tmux_pane_pid_start_time", "pane-start");
+        ensure_state_fields(&mut state);
+        let mut job = Object::new();
+        set_string(&mut job, "kind", "periodic-summary");
+        set_string(
+            &mut job,
+            "session_id",
+            "77777777-7777-7777-7777-777777777777",
+        );
+        set_number(&mut job, "content_generation", 3.0);
+        set_number(&mut job, "claimed_at", 10.0);
+        let mut job_owner = Object::new();
+        set_number(&mut job_owner, "owner_pid", 123.0);
+        set_string(&mut job_owner, "owner_pid_start_time", "codex-old");
+        set_string(&mut job_owner, "tmux_pane_id", "%5");
+        set_number(&mut job_owner, "tmux_pane_pid", 77.0);
+        set_string(&mut job_owner, "tmux_pane_pid_start_time", "pane-start");
+        job.insert("owner".to_string(), Value::Object(job_owner));
+        assert!(job_is_current(&mut state, &job));
+
+        apply_owner_candidate(&mut state, &owner);
+        assert!(!job_is_current(&mut state, &job));
     }
 
     #[test]
