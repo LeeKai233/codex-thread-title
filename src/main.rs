@@ -827,7 +827,9 @@ fn select_runtime_owner(
         .iter()
         .filter(|process| {
             preferred_pane.as_ref().is_some_and(|pane| {
-                process.ancestors.contains(&pane.pid) && path_matches_cwd(&process.cwd, cwd, true)
+                // Pane lineage is stronger than cwd: Codex may change its
+                // process cwd after the hook captured the session state.
+                process.ancestors.contains(&pane.pid)
             })
         })
         .cloned()
@@ -853,9 +855,7 @@ fn select_runtime_owner(
     let hinted = processes
         .iter()
         .filter(|process| {
-            !session_id.is_empty()
-                && process.argv.iter().any(|value| value == session_id)
-                && path_matches_cwd(&process.cwd, cwd, true)
+            !session_id.is_empty() && process.argv.iter().any(|value| value == session_id)
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -908,19 +908,19 @@ fn select_runtime_owner(
 
 fn runtime_ancestor_owner(session_id: &str, cwd: &Path) -> Option<OwnerCandidate> {
     let ids = process_ancestor_ids(std::process::id(), 32);
+    let mut cwd_match = None;
     for pid in ids.into_iter().skip(1) {
         let Some(process) = process_candidate(pid) else {
             continue;
         };
-        if !path_matches_cwd(&process.cwd, cwd, true) {
-            continue;
-        }
         if !session_id.is_empty() && process.argv.iter().any(|value| value == session_id) {
             return Some(owner_from_process(process, None, &tmux_pane_catalog()));
         }
-        return Some(owner_from_process(process, None, &tmux_pane_catalog()));
+        if cwd_match.is_none() && path_matches_cwd(&process.cwd, cwd, true) {
+            cwd_match = Some(owner_from_process(process, None, &tmux_pane_catalog()));
+        }
     }
-    None
+    cwd_match
 }
 
 fn discover_runtime_owner(
@@ -952,6 +952,23 @@ fn apply_owner_candidate(state: &mut Object, owner: &OwnerCandidate) {
     }
 }
 
+fn pane_candidate_matches_state(pane: &PaneCandidate, state: &Object) -> bool {
+    pane.id == value_string(state, "tmux_pane_id")
+        && pane.pid as i64 == value_i64(state, "tmux_pane_pid")
+        && pane.start_time == value_string(state, "tmux_pane_pid_start_time")
+}
+
+fn pane_identity_alive(state: &Object) -> bool {
+    let pane_id = value_string(state, "tmux_pane_id");
+    if pane_id.is_empty()
+        || value_i64(state, "tmux_pane_pid") <= 0
+        || value_string(state, "tmux_pane_pid_start_time").is_empty()
+    {
+        return false;
+    }
+    tmux_pane_identity(&pane_id).is_some_and(|pane| pane_candidate_matches_state(&pane, state))
+}
+
 #[cfg(test)]
 fn owner_candidate_matches_state(owner: &OwnerCandidate, state: &Object) -> bool {
     if owner.process.pid as i64 != value_i64(state, "owner_pid")
@@ -960,11 +977,7 @@ fn owner_candidate_matches_state(owner: &OwnerCandidate, state: &Object) -> bool
         return false;
     }
     match &owner.pane {
-        Some(pane) => {
-            pane.id == value_string(state, "tmux_pane_id")
-                && pane.pid as i64 == value_i64(state, "tmux_pane_pid")
-                && pane.start_time == value_string(state, "tmux_pane_pid_start_time")
-        }
+        Some(pane) => pane_candidate_matches_state(pane, state),
         None => value_string(state, "tmux_pane_id").is_empty(),
     }
 }
@@ -986,26 +999,24 @@ fn process_identity_alive(state: &Object) -> bool {
     if !expected.is_empty() && process_start_time(pid).is_none_or(|actual| actual != expected) {
         return false;
     }
+    let pane_id = value_string(state, "tmux_pane_id");
+    let pane_bound = if pane_id.is_empty() {
+        false
+    } else {
+        if !pane_identity_alive(state) {
+            return false;
+        }
+        true
+    };
     let expected_cwd = value_string(state, "cwd");
-    if !expected_cwd.is_empty()
+    if !pane_bound
+        && !expected_cwd.is_empty()
         && process_cwd(pid)
             .is_some_and(|actual| !path_matches_cwd(&actual, Path::new(&expected_cwd), true))
     {
         return false;
     }
-    let pane_id = value_string(state, "tmux_pane_id");
-    if pane_id.is_empty() {
-        return true;
-    }
-    let pane_pid = value_i64(state, "tmux_pane_pid");
-    let pane_start = value_string(state, "tmux_pane_pid_start_time");
-    if pane_pid <= 0 || pane_pid > u32::MAX as i64 || pane_start.is_empty() {
-        return false;
-    }
-    let Some(pane) = tmux_pane_identity(&pane_id) else {
-        return false;
-    };
-    pane.id == pane_id && pane.pid == pane_pid as u32 && pane.start_time == pane_start
+    true
 }
 
 fn parent_process_id(pid: u32) -> Option<u32> {
@@ -1422,11 +1433,14 @@ fn activity_epoch(state: &Object) -> f64 {
     parse_epoch(state.get("last_activity_at")).max(parse_epoch(state.get("updated_at")))
 }
 
-fn expire_abandoned_turn(
+fn expire_abandoned_turn_with_hooks(
     ws: &Workspace,
     session: &str,
     now: f64,
     settings: &Settings,
+    owner_alive: &dyn Fn(&Object) -> bool,
+    pane_alive: &dyn Fn(&Object) -> bool,
+    recover_owner: &dyn Fn(&mut Object) -> bool,
 ) -> io::Result<bool> {
     if !session_id_valid(session) {
         return Ok(false);
@@ -1440,11 +1454,16 @@ fn expire_abandoned_turn(
         if activity <= 0.0 || now - activity < settings.idle_lease {
             return None;
         }
-        if !process_identity_alive(state) {
+        if !owner_alive(state) {
+            // A live pane is still a valid session anchor even when the
+            // short-lived hook PID cannot yet be resolved to Codex.
+            if pane_alive(state) {
+                return None;
+            }
             // A hook can record its own short-lived PID while the Codex
             // process and pane remain alive. Recover those identities before
             // treating the turn as abandoned.
-            if recover_runtime_owner(state) && process_identity_alive(state) {
+            if recover_owner(state) && owner_alive(state) {
                 return None;
             }
         }
@@ -1486,6 +1505,26 @@ fn expire_abandoned_turn(
         return Ok(true);
     }
     Ok(false)
+}
+
+fn expire_abandoned_turn(
+    ws: &Workspace,
+    session: &str,
+    now: f64,
+    settings: &Settings,
+) -> io::Result<bool> {
+    let owner_alive = |state: &Object| process_identity_alive(state);
+    let pane_alive = |state: &Object| pane_identity_alive(state);
+    let recover_owner = |state: &mut Object| recover_runtime_owner(state);
+    expire_abandoned_turn_with_hooks(
+        ws,
+        session,
+        now,
+        settings,
+        &owner_alive,
+        &pane_alive,
+        &recover_owner,
+    )
 }
 
 fn handle_user_prompt(ws: &Workspace, payload: &Object) -> io::Result<Option<Object>> {
@@ -4037,15 +4076,31 @@ mod tests {
         }
     }
 
-    fn fake_codex(pid: u32, start_time: &str, ancestors: Vec<u32>) -> ProcessCandidate {
+    fn fake_codex_at(
+        pid: u32,
+        start_time: &str,
+        cwd: &str,
+        argv: Vec<String>,
+        ancestors: Vec<u32>,
+    ) -> ProcessCandidate {
         ProcessCandidate {
             pid,
             start_time: start_time.to_string(),
             tty: "/dev/pts/5".to_string(),
-            cwd: PathBuf::from("/workspace"),
-            argv: vec!["/usr/bin/codex".to_string()],
+            cwd: PathBuf::from(cwd),
+            argv,
             ancestors,
         }
+    }
+
+    fn fake_codex(pid: u32, start_time: &str, ancestors: Vec<u32>) -> ProcessCandidate {
+        fake_codex_at(
+            pid,
+            start_time,
+            "/workspace",
+            vec!["/usr/bin/codex".to_string()],
+            ancestors,
+        )
     }
 
     #[test]
@@ -4061,6 +4116,49 @@ mod tests {
         .expect("pane lineage should identify Codex");
         assert_eq!(owner.process.pid, 123);
         assert_eq!(owner.pane, Some(pane));
+    }
+
+    #[test]
+    fn pane_lineage_remains_authoritative_across_cwd_changes() {
+        let pane = fake_pane();
+        let owner = select_runtime_owner(
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            Path::new("/workspace"),
+            Some(pane.clone()),
+            std::slice::from_ref(&pane),
+            &[fake_codex_at(
+                123,
+                "codex-start",
+                "/other-worktree",
+                vec!["/usr/bin/codex".to_string()],
+                vec![123, 77],
+            )],
+        )
+        .expect("pane lineage should survive a cwd mismatch");
+        assert_eq!(owner.process.pid, 123);
+        assert_eq!(owner.process.cwd, PathBuf::from("/other-worktree"));
+        assert_eq!(owner.pane, Some(pane));
+    }
+
+    #[test]
+    fn session_hint_finds_codex_across_cwd_changes_without_a_pane() {
+        let session = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let owner = select_runtime_owner(
+            session,
+            Path::new("/workspace"),
+            None,
+            &[],
+            &[fake_codex_at(
+                123,
+                "codex-start",
+                "/other-worktree",
+                vec!["/usr/bin/codex".to_string(), session.to_string()],
+                vec![123],
+            )],
+        )
+        .expect("session hint should survive a cwd mismatch");
+        assert_eq!(owner.process.pid, 123);
+        assert!(owner.pane.is_none());
     }
 
     #[test]
@@ -4249,6 +4347,12 @@ mod tests {
             ),
             "codex-current"
         );
+
+        assert!(
+            claim_state_job_with_hooks(&ws, session, now + 1.0, &resolver, &alive,)
+                .expect("repeat claim state")
+                .is_none()
+        );
         fs::remove_dir_all(root).expect("remove test directory");
     }
 
@@ -4347,14 +4451,62 @@ mod tests {
         ensure_state_fields(&mut state);
         atomic_write(&ws.state_path(session), &Value::Object(state)).expect("write state");
 
-        assert!(
-            expire_abandoned_turn(&ws, session, now_epoch(), &test_settings())
-                .expect("expire turn")
-        );
+        let owner_alive = |_state: &Object| false;
+        let pane_alive = |_state: &Object| false;
+        let recover_owner = |_state: &mut Object| false;
+        assert!(expire_abandoned_turn_with_hooks(
+            &ws,
+            session,
+            now_epoch(),
+            &test_settings(),
+            &owner_alive,
+            &pane_alive,
+            &recover_owner,
+        )
+        .expect("expire turn"));
         let state = load_state(&ws, session);
         assert!(!value_bool(&state, "active_turn"));
         assert_eq!(value_string(&state, "inactive_reason"), "owner-unavailable");
         assert_eq!(parse_epoch(state.get("first_summary_queued_at")), 0.0);
+        fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[test]
+    fn unresolved_owner_does_not_abandon_a_live_pane() {
+        let root = test_temp_dir("live-pane-owner-unavailable");
+        let ws = Workspace::from_root_key(&root, "workspace");
+        let session = "88888888-8888-8888-8888-888888888888";
+        let mut state = Object::new();
+        set_string(&mut state, "session_id", session);
+        set_string(&mut state, "workspace_key", &ws.key);
+        set_bool(&mut state, "root_initialized", true);
+        set_bool(&mut state, "active_turn", true);
+        set_number(&mut state, "owner_pid", u32::MAX as f64);
+        set_string(&mut state, "tmux_pane_id", "%5");
+        set_number(&mut state, "tmux_pane_pid", 77.0);
+        set_string(&mut state, "tmux_pane_pid_start_time", "pane-start");
+        set_number(
+            &mut state,
+            "last_activity_at",
+            now_epoch() - IDLE_LEASE - 1.0,
+        );
+        ensure_state_fields(&mut state);
+        atomic_write(&ws.state_path(session), &Value::Object(state)).expect("write state");
+
+        let owner_alive = |_state: &Object| false;
+        let pane_alive = |_state: &Object| true;
+        let recover_owner = |_state: &mut Object| false;
+        assert!(!expire_abandoned_turn_with_hooks(
+            &ws,
+            session,
+            now_epoch(),
+            &test_settings(),
+            &owner_alive,
+            &pane_alive,
+            &recover_owner,
+        )
+        .expect("keep live pane turn"));
+        assert!(value_bool(&load_state(&ws, session), "active_turn"));
         fs::remove_dir_all(root).expect("remove test directory");
     }
 
