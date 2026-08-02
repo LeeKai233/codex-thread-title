@@ -50,9 +50,10 @@ dialogue; the GIF accelerates the two real-pixel segments to less than ten
 seconds, while the cast keeps the original terminal timing.
 
 The reproducible recorder leaves existing windows and panes untouched. It
-requires `tmux`, `codex`, `asciinema`, `ffmpeg`, `ffprobe`, `jq`, PowerShell,
-and a Windows `ffmpeg.exe` build with `gdigrab` support. The plugin must be
-enabled and trusted in Codex:
+requires the Rust `codex-thread-title` binary on `PATH` (or
+`CODEX_THREAD_TITLE_BINARY`), plus `tmux`, `codex`, `asciinema`, `ffmpeg`,
+`ffprobe`, `jq`, PowerShell, and a Windows `ffmpeg.exe` build with `gdigrab`
+support. The plugin must be enabled and trusted in Codex:
 
 ```sh
 ./demo/record-demo.sh --client /dev/pts/0 --reference-pane %3
@@ -140,6 +141,11 @@ retention. `auto` mode uses the first configured Codex provider whose key is
 available and falls back to a local title when no key is present. `local` mode
 never makes a provider request.
 
+`max_title_length` is a soft target, not a truncation boundary: complete phrases
+may exceed it when needed, up to the default 64-character safety limit (or a
+larger explicitly configured maximum). An oversized model result is discarded
+so the previous title remains intact.
+
 Model summaries send a clipped dialogue excerpt to the configured provider and
 consume provider tokens. Local titles do not make network requests. API keys
 are read from the environment only.
@@ -171,9 +177,9 @@ cargo test --locked
 cargo build --release
 ```
 
-The runtime has no Python or tmux dependency. The repository still contains
-the earlier Python implementation as a migration reference for existing local
-state; hooks and releases use only `codex-thread-title`.
+The runtime, hooks, tests, CI, and demo are implemented in Rust. tmux remains
+optional: it can provide pane metadata for ownership diagnostics, but titles
+and scheduling work without it.
 
 ## Data locations
 

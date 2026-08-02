@@ -4,10 +4,10 @@ set -Eeuo pipefail
 script_path=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/$(basename -- "${BASH_SOURCE[0]}")
 repo_root=$(cd -- "$(dirname -- "$script_path")/.." && pwd)
 region_script="$repo_root/demo/windows-terminal-region.ps1"
-plugin_script="$repo_root/plugins/codex-thread-title/scripts/codex_thread_title.py"
 cast_path="$repo_root/demo/thread-title-demo.cast"
 gif_path="$repo_root/demo/thread-title-demo.gif"
 codex_bin=$(command -v codex || true)
+title_bin="${CODEX_THREAD_TITLE_BINARY:-$(command -v codex-thread-title || true)}"
 asciinema_bin=$(command -v asciinema || true)
 ffmpeg_bin=$(command -v ffmpeg || true)
 ffprobe_bin=$(command -v ffprobe || true)
@@ -54,7 +54,6 @@ capture_h=0
 capture_title=""
 capture_dpi=96
 capture_cell_width=""
-record_started_at=0
 
 first_prompt="For the Codex Thread Title plugin demo, run exactly 'sleep 30' as your first action so this recording can observe the active turn. Then reply exactly 'README phase complete'. Do not inspect or modify files."
 second_prompt="Switch focus to test coverage and CI reliability. Run exactly 'sleep 30' as your first action, then inspect tests and .github/workflows/ci.yml read-only. Do not modify files."
@@ -79,62 +78,46 @@ EOF
 }
 
 state_snapshot() {
-    python3 - "$demo_pane" "$session_id" "$first_prompt" "$record_started_at" <<'PY'
-import json
-import os
-import sys
-from pathlib import Path
+    local roots=()
+    local configured_root="${PLUGIN_DATA:-}"
+    local codex_home_value="${CODEX_HOME:-$HOME/.codex}"
+    local state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
+    local root state_path updated candidate="" candidate_updated=""
 
-pane_id = sys.argv[1]
-session_hint = sys.argv[2]
-prompt_hint = sys.argv[3]
-minimum_mtime = float(sys.argv[4] or 0)
-codex_home = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
-roots = []
-configured = os.environ.get("PLUGIN_DATA")
-if configured:
-    roots.append(Path(configured).expanduser())
-roots.extend(codex_home.joinpath("plugins", "data").glob("*"))
-state_home = Path(os.environ.get("XDG_STATE_HOME", "~/.local/state")).expanduser()
-roots.append(state_home / "codex-thread-title")
+    [[ -n "$configured_root" ]] && roots+=("$configured_root")
+    for root in "$codex_home_value"/plugins/data/codex-thread-title*; do
+        [[ -d "$root" ]] && roots+=("$root")
+    done
+    roots+=("$state_home/codex-thread-title")
 
-seen = set()
-matches = []
-for root in roots:
-    root = root.resolve() if root.exists() else root
-    if root in seen:
-        continue
-    seen.add(root)
-    for path in root.glob("thread-title-state/*.json"):
-        try:
-            if path.stat().st_mtime < minimum_mtime:
+    for root in "${roots[@]}"; do
+        [[ -d "$root/workspaces" ]] || continue
+        while IFS= read -r -d '' state_path; do
+            if ! jq -e --arg pane "$demo_pane" --arg session "$session_id" \
+                --arg prompt "$first_prompt" '
+                (($pane | length) > 0 and .tmux_pane_id == $pane)
+                or (($session | length) > 0 and .session_id == $session)
+                or (($session | length) == 0 and .first_user_prompt == $prompt)
+            ' "$state_path" >/dev/null 2>&1; then
                 continue
-        except OSError:
-            continue
-        try:
-            value = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if (
-            value.get("tmux_pane_id") == pane_id
-            or (session_hint and value.get("session_id") == session_hint)
-            or (not session_hint and value.get("first_user_prompt") == prompt_hint)
-        ):
-            matches.append((str(value.get("updated_at", "")), path, value))
+            fi
+            updated=$(jq -r '.updated_at // ""' "$state_path")
+            if [[ -z "$candidate" || "$updated" > "$candidate_updated" ]]; then
+                candidate="$state_path"
+                candidate_updated="$updated"
+            fi
+        done < <(find "$root/workspaces" -type f -path '*/state/*.json' -print0 2>/dev/null)
+    done
 
-if not matches:
-    raise SystemExit(1)
-
-_, path, value = max(matches, key=lambda item: item[0])
-fields = (
-    str(path.parent.parent),
-    str(value.get("session_id", "")),
-    str(value.get("title", "")),
-    str(value.get("title_source", "")),
-    str(value.get("active_turn", False)).lower(),
-)
-print("\t".join(fields))
-PY
+    [[ -n "$candidate" ]] || return 1
+    root="${candidate%/workspaces/*}"
+    jq -r --arg root "$root" '[
+        $root,
+        (.session_id // ""),
+        (.title // ""),
+        (.title_source // ""),
+        ((.active_turn // false) | tostring)
+    ] | @tsv' "$candidate"
 }
 
 read_snapshot() {
@@ -212,102 +195,63 @@ wait_for_initial_state() {
 
 queue_targeted_periodic_summary() {
     local data_root_value=$1
-    local session_id_value=$2
     PLUGIN_DATA="$data_root_value" CODEX_THREAD_TITLE_SUMMARY_INTERVAL_SECONDS="$demo_interval" \
         CODEX_THREAD_TITLE_SUMMARY_MODE="$demo_summary_mode" \
-        TMUX_PANE="$demo_pane" python3 - "$plugin_script" "$session_id_value" <<'PY'
-import importlib.util
-import sys
-import types
-from pathlib import Path
-
-script_path = Path(sys.argv[1]).resolve()
-session_id = sys.argv[2]
-spec = importlib.util.spec_from_file_location("codex_thread_title_demo", script_path)
-if spec is None or spec.loader is None:
-    raise SystemExit("cannot load thread-title script")
-module = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = module
-spec.loader.exec_module(module)
-root = module.plugin_data()
-
-owner = module.capture_runtime_owner(session_id, "")
-if owner:
-    def refresh_owner(value):
-        value.update(owner)
-        return value, None
-    module.update_state(root, session_id, refresh_owner)
-
-job = module.claim_state_job(root, session_id, kind="periodic-summary")
-if job is None:
-    raise SystemExit("periodic summary is not due or the demo turn is no longer active")
-job_path = root / module.JOB_DIR_NAME / f"{session_id}-periodic-summary-demo-{module.time.time_ns()}.json"
-module.atomic_write_json(job_path, job)
-module.worker_command(types.SimpleNamespace(job=str(job_path)))
-PY
+        TMUX_PANE="$demo_pane" "$title_bin" scheduler
 }
 
 run_first_summary_worker() {
     local data_root_value=$1
     local session_id_value=$2
+    local state_path job_path found=0
+    state_path=$(find "$data_root_value/workspaces" -type f \
+        -path "*/state/${session_id_value}.json" -print -quit 2>/dev/null)
+    [[ -n "$state_path" ]] || return 1
+    if jq -e '((.first_summary_at // 0) > 0 and (.title // "") != "")' \
+        "$state_path" >/dev/null 2>&1; then
+        return 0
+    fi
+    while IFS= read -r -d '' job_path; do
+        found=1
+        PLUGIN_DATA="$data_root_value" CODEX_THREAD_TITLE_SUMMARY_MODE="$demo_summary_mode" \
+            TMUX_PANE="$demo_pane" "$title_bin" worker "$job_path" || return 1
+    done < <(find "${state_path%/state/*}/jobs" -type f \
+        -path "*/jobs/${session_id_value}-first-summary-*.json" -print0 2>/dev/null)
+    ((found == 0)) || return 0
+
+    local queued_at workspace_key generation owner job_tmp
+    queued_at=$(jq -r '.first_summary_queued_at // 0' "$state_path")
+    awk -v value="$queued_at" 'BEGIN { exit !(value > 0) }' || return 1
+    workspace_key=$(jq -r '.workspace_key // ""' "$state_path")
+    [[ -n "$workspace_key" ]] || workspace_key="${state_path%/state/*}"
+    workspace_key="${workspace_key##*/workspaces/}"
+    generation=$(jq -r '.content_generation // 0' "$state_path")
+    owner=$(jq -c '{
+        tmux_pane_id, tmux_pane_pid, tmux_pane_pid_start_time,
+        codex_pid, codex_pid_start_time
+    } | with_entries(select(.value != null and .value != ""))' "$state_path")
+    job_path="${state_path%/state/*}/jobs/${session_id_value}-first-summary-demo-$(date +%s%N).json"
+    job_tmp="${job_path}.tmp.$$"
+    mkdir -p -- "${job_path%/*}"
+    jq -n \
+        --arg session "$session_id_value" \
+        --arg workspace "$workspace_key" \
+        --arg prompt "$(jq -r '.first_user_prompt // ""' "$state_path")" \
+        --argjson generation "$generation" \
+        --argjson claimed_at "$queued_at" \
+        --argjson owner "$owner" \
+        '{
+            kind: "first-summary",
+            session_id: $session,
+            workspace_key: $workspace,
+            prompt: $prompt,
+            content_generation: $generation,
+            claimed_at: $claimed_at,
+            owner: $owner
+        }' >"$job_tmp"
+    mv -f -- "$job_tmp" "$job_path"
     PLUGIN_DATA="$data_root_value" CODEX_THREAD_TITLE_SUMMARY_MODE="$demo_summary_mode" \
-        TMUX_PANE="$demo_pane" python3 - "$plugin_script" "$session_id_value" <<'PY'
-import importlib.util
-import sys
-import types
-from pathlib import Path
-
-script_path = Path(sys.argv[1]).resolve()
-session_id = sys.argv[2]
-spec = importlib.util.spec_from_file_location("codex_thread_title_demo_first", script_path)
-if spec is None or spec.loader is None:
-    raise SystemExit("cannot load thread-title script")
-module = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = module
-spec.loader.exec_module(module)
-root = module.plugin_data()
-state_path = module.state_path(root, session_id)
-state = module.load_json(state_path)
-if not state:
-    raise SystemExit("first-summary state is not available")
-if state.get("first_summary_at") and state.get("title"):
-    raise SystemExit(0)
-
-owner = module.capture_runtime_owner(session_id, str(state.get("cwd") or ""))
-if owner:
-    def refresh_owner(value):
-        value.update(owner)
-        return value, None
-    module.update_state(root, session_id, refresh_owner)
-    state = module.load_json(state_path)
-
-job_path = next(
-    iter(sorted((root / module.JOB_DIR_NAME).glob(f"{session_id}-first-summary-*.json"))),
-    None,
-)
-if job_path is None:
-    queued_at = module.parse_epoch(state.get("first_summary_queued_at"))
-    if queued_at:
-        job = {
-            "kind": "first-summary",
-            "session_id": session_id,
-            "prompt": str(state.get("first_user_prompt") or ""),
-            "title_turn": 0,
-            "remote_socket": str(state.get("remote_socket") or module.default_socket()),
-            "api_base": str(state.get("api_base") or ""),
-            "content_generation": state.get("content_generation", 0),
-            "claimed_at": queued_at,
-            "owner": module.owner_snapshot(state),
-        }
-    else:
-        job = module.claim_state_job(root, session_id, kind="first-summary")
-    if job is None:
-        raise SystemExit("first-summary job is not queued")
-    job_path = root / module.JOB_DIR_NAME / f"{session_id}-first-summary-demo-{module.time.time_ns()}.json"
-    module.atomic_write_json(job_path, job)
-
-module.worker_command(types.SimpleNamespace(job=str(job_path)))
-PY
+        TMUX_PANE="$demo_pane" "$title_bin" worker "$job_path"
 }
 
 find_client() {
@@ -615,17 +559,18 @@ install_artifact() {
 
 check_prerequisites() {
     need_command tmux
-    need_command python3
     need_command jq
     need_command shellcheck
     [[ -n "$asciinema_bin" ]] || fail 'missing command: asciinema'
     [[ -n "$ffmpeg_bin" ]] || fail 'missing command: ffmpeg'
     [[ -n "$ffprobe_bin" ]] || fail 'missing command: ffprobe'
     [[ -n "$codex_bin" ]] || fail 'missing command: codex'
+    [[ -n "$title_bin" ]] || fail 'missing command: codex-thread-title (set CODEX_THREAD_TITLE_BINARY to override)'
+    command -v "$title_bin" >/dev/null 2>&1 || [[ -x "$title_bin" ]] \
+        || fail "title binary is not executable: $title_bin"
     [[ -n "$windows_ffmpeg" ]] || fail 'missing Windows command: ffmpeg.exe'
     [[ -n "$powershell_bin" ]] || fail 'missing command: powershell.exe'
     [[ -n "$wslpath_bin" ]] || fail 'missing command: wslpath'
-    [[ -f "$plugin_script" ]] || fail "plugin script not found: $plugin_script"
     [[ -f "$region_script" ]] || fail "region helper not found: $region_script"
 }
 
@@ -648,7 +593,6 @@ record_demo() {
     find_client
     load_client_context
     find_reference_pane
-    record_started_at=$(date +%s)
     prepare_temp_paths
     trap cleanup EXIT INT TERM
 
@@ -673,7 +617,7 @@ record_demo() {
     send_prompt "$second_prompt"
     sleep "$demo_interval"
     read_snapshot || fail 'could not read active demo state before periodic summary'
-    queue_targeted_periodic_summary "$data_root" "$session_id"
+    queue_targeted_periodic_summary "$data_root"
     wait_for_periodic_summary "$first_title" || fail 'timed out waiting for model-periodic-summary'
     periodic_title=$title
     stop_screen_capture

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Kept generated titles as complete task phrases: the configured maximum is a
+  soft target, with a default 64-character safety limit and fallback instead
+  of mid-phrase truncation.
+- Removed the legacy runtime, tests, CI matrix, and demo helpers so the plugin
+  is implemented and shipped entirely in Rust.
+
 ## 0.2.0
 
 - Replaced the hook runtime with the cross-platform Rust `codex-thread-title` binary.

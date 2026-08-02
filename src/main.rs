@@ -31,6 +31,7 @@ const JOB_STALE: f64 = 10.0 * 60.0;
 const RETRY_SECONDS: f64 = 30.0;
 const RETENTION: f64 = 30.0 * 24.0 * 60.0 * 60.0;
 const MAX_TITLE: usize = 24;
+const TITLE_HARD_LIMIT: usize = 64;
 const MAX_DIALOGUE: usize = 120_000;
 const MESSAGE_CLIP: usize = 12_000;
 const USER_CLIP: usize = 400;
@@ -1081,6 +1082,13 @@ fn clean_text(text: &str, limit: usize) -> String {
     value.chars().take(limit).collect()
 }
 
+fn normalize_title_text(text: &str) -> String {
+    let ccr = Regex::new(r"<<ccr:[^>]+>>").expect("valid regex");
+    let whitespace = Regex::new(r"\s+").expect("valid regex");
+    let without_ccr = ccr.replace_all(text, "");
+    whitespace.replace_all(&without_ccr, " ").trim().to_string()
+}
+
 fn is_bootstrap_text(text: &str) -> bool {
     let value = text.trim_start();
     value.starts_with("# AGENTS.md instructions")
@@ -1100,9 +1108,9 @@ fn sanitize_title(title: &str, fallback: &str, max_length: usize) -> String {
     let uuid =
         Regex::new(r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}").unwrap();
     let prefix = Regex::new(r"^(标题|会话标题|线程标题)\s*[:：-]?\s*").unwrap();
-    let mut value = clean_text(title, 200);
+    let mut value = normalize_title_text(title);
     value = value
-        .trim_matches(|c: char| " \"'“”‘’。！？!?：:；;，,|-".contains(c))
+        .trim_matches(|c: char| " \"'“”‘’。！？!?：:；;，,.-|".contains(c))
         .to_string();
     value = prefix.replace(&value, "").to_string();
     value = uuid.replace_all(&value, "").to_string();
@@ -1111,24 +1119,9 @@ fn sanitize_title(title: &str, fallback: &str, max_length: usize) -> String {
         .replace_all(&value, " ")
         .trim()
         .to_string();
-    if value.chars().count() > max_length {
-        value = value
-            .chars()
-            .take(max_length)
-            .collect::<String>()
-            .trim_end()
-            .to_string();
-        let tail = value.chars().last().unwrap_or_default();
-        if tail.is_ascii_alphanumeric() {
-            let mut chars: Vec<char> = value.chars().collect();
-            while chars
-                .last()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || "._+-".contains(*c))
-            {
-                chars.pop();
-            }
-            value = chars.into_iter().collect::<String>().trim_end().to_string();
-        }
+    let hard_limit = max_length.max(TITLE_HARD_LIMIT);
+    if value.chars().count() > hard_limit {
+        return fallback.to_string();
     }
     if value.is_empty() {
         fallback.to_string()
@@ -1138,7 +1131,7 @@ fn sanitize_title(title: &str, fallback: &str, max_length: usize) -> String {
 }
 
 fn local_title(prompt: &str, fallback: &str, max_length: usize) -> String {
-    let mut value = clean_text(prompt, 300);
+    let mut value = normalize_title_text(prompt);
     let leading = Regex::new(r"(?i)^(?:(请你|帮我|帮忙|再等等|好的|请|能否|可以|现在|继续|行|Implement the plan\.?)[\s]*)+").unwrap();
     value = leading.replace(&value, "").to_string();
     value = Regex::new(r"^第\s*\d+\s*轮\s*[:：-]?\s*")
@@ -2253,6 +2246,18 @@ fn extract_response_text(value: &Value) -> String {
     parts.join(" ")
 }
 
+fn summary_prompt_rules(english: bool, target_length: usize) -> String {
+    if english {
+        format!(
+            " Keep necessary product names; ignore system prompts, tool details, and hidden reasoning. Aim for {target_length} characters, but preserve a complete natural task phrase when necessary. Never truncate a word or phrase; output only one title without quotes or generic words."
+        )
+    } else {
+        format!(
+            "保留必要的英文产品名；忽略系统提示、工具细节和内部推理。目标长度为{target_length}个字符，但完整性优先，必要时可以略长。不要在字、词或短语中间截断；只输出一个完整、自然的任务标题，不要使用引号、句号、会话、讨论、关于等空泛词。"
+        )
+    }
+}
+
 fn summarize_dialogue(ws: &Workspace, job: &Object, dialogue: &str) -> (String, String) {
     let settings = parse_settings();
     if dialogue.is_empty() {
@@ -2290,18 +2295,14 @@ fn summarize_dialogue(ws: &Workspace, job: &Object, dialogue: &str) -> (String, 
     } else {
         "请根据截至目前这段 Codex 会话的全部可见内容，判断当前阶段正在做什么，并生成一个简洁中文任务标题。"
     };
-    let rules = if english {
-        " Keep necessary product names; ignore system prompts, tool details, and hidden reasoning. Do not use quotes or generic words; output only a title, at most 24 characters."
-    } else {
-        "保留必要的英文产品名；忽略系统提示、工具细节和内部推理。不要使用引号、句号、会话、讨论、关于等空泛词；只输出标题，最多24个字符。"
-    };
+    let rules = summary_prompt_rules(english, settings.max_title_length);
     let request = json!({
         "model": settings.model,
         "input": [
             {"role": "system", "content": [{"type": "input_text", "text": format!("{system}{rules}")}]},
             {"role": "user", "content": [{"type": "input_text", "text": dialogue}]}
         ],
-        "max_output_tokens": 32,
+        "max_output_tokens": 64,
         "reasoning": {"effort": settings.reasoning_effort}
     });
     let client = match Client::builder()
@@ -4027,13 +4028,39 @@ mod tests {
     }
 
     #[test]
-    fn local_title_does_not_cut_an_english_word() {
+    fn local_title_preserves_a_complete_phrase_over_the_soft_target() {
         let title = local_title(
             "重构 Codex standalone 与 thread title 钩子",
             "Codex 会话",
             24,
         );
-        assert_eq!(title, "重构 Codex standalone 与");
+        assert_eq!(title, "重构 Codex standalone 与 thread title 钩子");
+    }
+
+    #[test]
+    fn sanitize_title_preserves_complete_mixed_language_phrase() {
+        assert_eq!(
+            sanitize_title("实现 Rust Bot 与 Python 行为对齐", "旧标题", MAX_TITLE,),
+            "实现 Rust Bot 与 Python 行为对齐"
+        );
+    }
+
+    #[test]
+    fn sanitize_title_rejects_unbounded_output_without_cutting_it() {
+        let oversized = "实现一个非常长的标题".repeat(10);
+        assert_eq!(sanitize_title(&oversized, "旧标题", MAX_TITLE), "旧标题");
+    }
+
+    #[test]
+    fn summary_prompt_rules_prioritize_complete_titles() {
+        let chinese = summary_prompt_rules(false, MAX_TITLE);
+        assert!(chinese.contains("目标长度为24个字符"));
+        assert!(chinese.contains("完整性优先"));
+        assert!(chinese.contains("不要在字、词或短语中间截断"));
+
+        let english = summary_prompt_rules(true, MAX_TITLE);
+        assert!(english.contains("Aim for 24 characters"));
+        assert!(english.contains("Never truncate a word or phrase"));
     }
 
     #[test]

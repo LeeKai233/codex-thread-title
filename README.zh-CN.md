@@ -29,7 +29,10 @@ app-server daemon。
 
 这段录制是当前附着的 Windows Terminal Preview 会话中，临时 2x2 window 左下 pane 的真实像素。它保留了实时 WSL 终端背景、字体、Codex TUI、pane 标题和 tmux 状态栏。pane 上方额外保留了一行终端空间，避免标题贴在裁剪边缘；纤细且上下留有余量的红框会跟随变化中的 thread title。标题会从首个 prompt 更新到第二阶段对话；GIF 将两段真实像素加速到十秒以内，而 cast 保留原始终端时序。
 
-可复现的录制脚本不会触碰已有 window 和 pane。它需要 `tmux`、`codex`、`asciinema`、`ffmpeg`、`ffprobe`、`jq`、PowerShell，以及支持 `gdigrab` 的 Windows `ffmpeg.exe`。同时必须在 Codex 中启用并信任本插件：
+可复现的录制脚本不会触碰已有 window 和 pane。它需要把 Rust 二进制
+`codex-thread-title` 放在 `PATH` 中（或设置 `CODEX_THREAD_TITLE_BINARY`），还需要
+`tmux`、`codex`、`asciinema`、`ffmpeg`、`ffprobe`、`jq`、PowerShell，以及支持
+`gdigrab` 的 Windows `ffmpeg.exe`。同时必须在 Codex 中启用并信任本插件：
 
 ```sh
 ./demo/record-demo.sh --client /dev/pts/0 --reference-pane %3
@@ -100,6 +103,10 @@ Linux/WSL 使用 `$XDG_CONFIG_HOME/codex-thread-title/config.toml`，Windows 使
 
 名为 `CODEX_THREAD_TITLE_*` 的环境变量会覆盖配置文件设置。支持的文件配置项见 [`config.example.toml`](config.example.toml)。可配置内容包括标题语言、模型、provider、API base、API key 环境变量名、摘要模式、刷新间隔、标题最大长度和状态保留时间。`auto` 模式会使用第一个存在可用 key 的 Codex provider；没有 key 时回退到本地标题。`local` 模式永远不会发起 provider 请求。
 
+`max_title_length` 是软目标，不是强制截断边界：为保持短语完整，标题可以超过该长度，
+默认不会超过 64 个字符的安全上限；显式配置更大的值时也会采用该更大边界。模型返回
+过长结果时会丢弃本次更新，保留原有标题。
+
 模型摘要会把裁剪后的对话片段发送给配置的 provider，并消耗 provider token。本地标题不会发起网络请求。API key 只从环境变量读取。
 
 ## 可选的持久 scheduler
@@ -127,8 +134,8 @@ cargo test --locked
 cargo build --release
 ```
 
-运行时不依赖 Python 或 tmux。仓库中仍保留早期 Python 实现，作为已有本地状态迁移
-的参考；实际 hooks 和 Release 只使用 `codex-thread-title`。
+运行时、hooks、测试、CI 和 demo 全部由 Rust 实现。tmux 仍然是可选项：它可以提供
+pane 元数据来增强归属诊断，但标题和调度不依赖 tmux。
 
 ## 数据位置
 
